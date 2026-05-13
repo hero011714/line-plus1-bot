@@ -1951,6 +1951,7 @@ def handle_message(event):
         msg += "+ / +N：報名（最多 10 次）\n"
         msg += "- / -N：扣次數\n"
         msg += "查帳：查看自己的帳目\n"
+        msg += "群組帳單：查看當前群組所有欠款\n"
         msg += "名單：查看本次報名名單\n"
         if is_admin:
             msg += "\n【管理員指令】\n"
@@ -2113,6 +2114,68 @@ def handle_message(event):
                     line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 找不到指定用戶"))
             else:
                 line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 請使用「已繳 @人」格式（可一次 @多人）"))
+        return
+
+    if text == "群組帳單":
+        cur = get_cursor()
+        if not cur:
+            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 資料庫連線失敗"))
+            return
+        cur.execute("""
+            SELECT u.user_id, u.name, u.count
+            FROM users u
+            WHERE u.group_id = %s AND u.count > 0
+            ORDER BY u.count DESC
+        """, (group_id,))
+        rows = cur.fetchall()
+
+        cur.execute("SELECT value FROM config WHERE group_id=%s AND key='price'", (group_id,))
+        price_row = cur.fetchone()
+        group_price = int(price_row[0]) if price_row else 50
+
+        msg = "📋 群組帳單：\n\n"
+        has_debt = False
+        for uid, name, count in rows:
+            if is_yearly_member(uid, group_id):
+                continue
+            display_name = name
+            if not display_name:
+                cur.execute("SELECT name FROM signups WHERE user_id=%s AND group_id=%s", (uid, group_id))
+                row = cur.fetchone()
+                if row and row[0]:
+                    display_name = row[0]
+            if not display_name or len(display_name) <= 4:
+                api_name = fetch_group_member_name(uid, group_id)
+                if api_name:
+                    display_name = api_name
+                    cur.execute("""
+                        INSERT INTO users (user_id, group_id, name, count, last_fetch)
+                        VALUES (%s, %s, %s, 0, 0)
+                        ON CONFLICT (user_id, group_id)
+                        DO UPDATE SET name = EXCLUDED.name
+                    """, (uid, group_id, display_name))
+                else:
+                    try:
+                        profile = line_bot_api.get_profile(uid)
+                        display_name = profile.display_name
+                        cur.execute("""
+                            INSERT INTO users (user_id, group_id, name, count, last_fetch)
+                            VALUES (%s, %s, %s, 0, 0)
+                            ON CONFLICT (user_id, group_id)
+                            DO UPDATE SET name = EXCLUDED.name
+                        """, (uid, group_id, display_name))
+                    except:
+                        pass
+            if not display_name:
+                display_name = uid[-4:]
+            if len(display_name) <= 4:
+                msg += f"  {display_name}: {count}次 / {count*group_price}元\n"
+            else:
+                msg += f"  @{display_name}: {count}次 / {count*group_price}元\n"
+            has_debt = True
+        if not has_debt:
+            msg = "✅ 目前無欠款"
+        line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
         return
 
     if text == "全部帳單" and user_id == ADMIN_ID:
