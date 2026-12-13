@@ -19,3 +19,10 @@ build/
 fix_secrets.py
 test_pw.py
 backup_*.json
+
+# 本機暫存與解壓縮出來的資料夾
+fix.py
+test_result.txt
+line-bot-*/
+*.zip
+.coverage

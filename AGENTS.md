@@ -4,9 +4,9 @@ This file provides system context, build/test commands, and coding guidelines fo
 
 ## 1. Project Overview
 - **Type**: LINE Messaging API Bot.
-- **Framework**: FastAPI + Uvicorn.
+- **Framework**: FastAPI + Uvicorn, LINE Messaging API via `line-bot-sdk` v3 (`linebot.v3`).
 - **Database**: PostgreSQL (using `psycopg2`).
-- **Deployment**: Render.com (via `.github/workflows/deploy.yml` and `render.yaml`).
+- **Deployment**: Render.com auto-deploy from `main` (`render.yaml`). GitHub Actions runs the tests on every push (`.github/workflows/test.yml`).
 - **Core Architecture**: The application is currently a monolithic Python script (`main.py`) handling all HTTP routing, business logic, LINE event parsing, and database transactions.
 
 ## 2. Build, Run, and Test Commands
@@ -20,9 +20,9 @@ uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ### Dependency Management
 Install dependencies using `pip`:
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # app + test tools
 ```
-Whenever adding a new dependency, ensure it is appended to `requirements.txt`.
+Runtime dependencies are pinned in `requirements.txt`; test/lint tools in `requirements-dev.txt`.
 
 ### Testing
 Tests live in `tests/` and run against a real PostgreSQL database. Set `TEST_DATABASE_URL` (e.g. `postgresql://postgres@localhost:5432/postgres?sslmode=disable`); without it the tests are skipped. **Never point it at the production database** — each test drops and recreates the tables.
