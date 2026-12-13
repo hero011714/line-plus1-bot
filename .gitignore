@@ -10,3 +10,11 @@ venv/
 *.egg-info/
 dist/
 build/
+
+# Local / backup files
+*.backup
+*.tmp
+*.patch
+.env
+fix_secrets.py
+test_pw.py
