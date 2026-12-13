@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -32,7 +33,8 @@ log = logging.getLogger("line-bot")
 CHANNEL_SECRET = os.getenv("CHANNEL_SECRET", "")
 CHANNEL_ACCESS_TOKEN = os.getenv("CHANNEL_ACCESS_TOKEN", "")
 ADMIN_ID = os.getenv("ADMIN_ID", "")
-DATABASE_URL = os.getenv("DATABASE_URL", "")
+# 去掉前後空白與引號：從後台複製時很容易多帶
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'").strip()
 
 DEFAULT_PRICE = 60
 DEFAULT_SIGNUP_LIMIT = 10
@@ -77,6 +79,19 @@ def _mark_db_failure(err: Exception) -> None:
     log.error("Database connection failed: %s", err)
 
 
+def dsn_fingerprint(dsn: str) -> str:
+    """連線目標摘要：帳號、主機、密碼長度與雜湊前 8 碼（無法還原密碼），用來比對設定。"""
+    try:
+        from psycopg2.extensions import parse_dsn
+        p = parse_dsn(dsn)
+    except Exception as e:
+        return f"無法解析 DATABASE_URL：{e}"
+    pw = p.get("password", "")
+    digest = hashlib.sha256(pw.encode()).hexdigest()[:8]
+    return (f"user={p.get('user')} host={p.get('host')} port={p.get('port')} "
+            f"db={p.get('dbname')} pw_len={len(pw)} pw_hash={digest}")
+
+
 def _get_pool() -> pg_pool.ThreadedConnectionPool:
     global _pool
     if _pool is not None:
@@ -87,6 +102,7 @@ def _get_pool() -> pg_pool.ThreadedConnectionPool:
         if not DATABASE_URL:
             raise DatabaseUnavailable("DATABASE_URL 未設定")
         kwargs = {} if "sslmode=" in DATABASE_URL else {"sslmode": "require"}
+        log.info("DB target: %s", dsn_fingerprint(DATABASE_URL))
         try:
             _pool = pg_pool.ThreadedConnectionPool(
                 1, DB_MAX_CONNECTIONS, dsn=DATABASE_URL, connect_timeout=10, **kwargs
