@@ -1,2666 +1,1329 @@
+"""LINE 羽球社團記帳機器人。
+
+結構：
+- 資料庫層：連線池、交易、啟動時的資料表建立與遷移
+- 帳務邏輯：開團、報名、扣次數、單價、繳費（每個會改帳的動作都在單一交易內完成）
+- 權限：超級管理員（ADMIN_ID）與各群組的管理員
+- LINE 指令處理：handle_message
+"""
+
+from __future__ import annotations
+
+import logging
 import os
 import re
-import psycopg2
-import asyncio
+import threading
 import time
-import psutil
-from datetime import datetime, timedelta, timezone
-from fastapi import FastAPI, Request, BackgroundTasks
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+import psycopg2
+from fastapi import FastAPI, Request
 from linebot import LineBotApi, WebhookHandler
-from linebot.models import MessageEvent, TextMessage, TextSendMessage, JoinEvent
 from linebot.exceptions import InvalidSignatureError
+from linebot.models import JoinEvent, MessageEvent, TextMessage, TextSendMessage
+from psycopg2 import pool as pg_pool
+from starlette.concurrency import run_in_threadpool
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("line-bot")
 
 CHANNEL_SECRET = os.getenv("CHANNEL_SECRET", "")
 CHANNEL_ACCESS_TOKEN = os.getenv("CHANNEL_ACCESS_TOKEN", "")
 ADMIN_ID = os.getenv("ADMIN_ID", "")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 
+DEFAULT_PRICE = 60
+DEFAULT_SIGNUP_LIMIT = 10
+DEFAULT_EVENT_HOURS = 30
+DEFAULT_MAX_PER_ACTION = 10
+PROFILE_REFRESH_SECONDS = 86400
+
+# 連線失敗後的冷卻時間：避免用錯誤密碼一直重試，被 Supabase pooler 暫時封鎖
+DB_RETRY_COOLDOWN = 30
+DB_MAX_CONNECTIONS = 4
+
+# 已經移除的「開團設定」功能留下的設定值，啟動時清掉
+LEGACY_CONFIG_KEYS = (
+    "auto_open_days", "auto_open_time", "auto_opened", "auto_open_triggered_date",
+    "zero_play_open_days", "zero_play_open_time", "zero_play_open_triggered",
+    "schedule_days", "schedule_time", "auto_schedule_days", "auto_schedule_time",
+    "auto_schedule_triggered_date",
+)
+
 line_bot_api = LineBotApi(CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(CHANNEL_SECRET)
-_bot_user_id = None
-
-def get_bot_user_id():
-    global _bot_user_id
-    if _bot_user_id:
-        return _bot_user_id
-    try:
-        bot_info = line_bot_api.get_bot_info()
-        _bot_user_id = bot_info.user_id
-        print(f"[BOT_ID] Cached: {_bot_user_id}")
-    except Exception as e:
-        print(f"[BOT_ID] Error: {e}")
-    return _bot_user_id
-
 app = FastAPI()
 
-conn = None
 
-def get_db():
-    global conn
-    if not conn or conn.closed:
+# ══════════════════════════════════════════════════════════════════
+# 資料庫層
+# ══════════════════════════════════════════════════════════════════
+
+class DatabaseUnavailable(Exception):
+    """資料庫暫時無法使用（未設定、連線失敗或冷卻中）。"""
+
+
+_pool: pg_pool.ThreadedConnectionPool | None = None
+_pool_lock = threading.Lock()
+_conn_slots = threading.BoundedSemaphore(DB_MAX_CONNECTIONS)
+_last_db_failure = 0.0
+
+
+def _mark_db_failure(err: Exception) -> None:
+    global _last_db_failure
+    _last_db_failure = time.time()
+    log.error("Database connection failed: %s", err)
+
+
+def _get_pool() -> pg_pool.ThreadedConnectionPool:
+    global _pool
+    if _pool is not None:
+        return _pool
+    with _pool_lock:
+        if _pool is not None:
+            return _pool
+        if not DATABASE_URL:
+            raise DatabaseUnavailable("DATABASE_URL 未設定")
+        kwargs = {} if "sslmode=" in DATABASE_URL else {"sslmode": "require"}
         try:
-            import urllib.parse
-            parsed = urllib.parse.urlparse(DATABASE_URL)
-            conn = psycopg2.connect(
-                host=parsed.hostname,
-                port=parsed.port or 5432,
-                database=parsed.path.lstrip('/'),
-                user=parsed.username,
-                password=urllib.parse.unquote(parsed.password) if parsed.password else '',
-                sslmode='require'
+            _pool = pg_pool.ThreadedConnectionPool(
+                1, DB_MAX_CONNECTIONS, dsn=DATABASE_URL, connect_timeout=10, **kwargs
             )
-            conn.autocommit = True
-            print("Database connected successfully")
-        except Exception as e:
-            print(f"Database connection failed: {e}")
-            return None
-    else:
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT 1")
-            cur.close()
-        except Exception:
-            try:
-                conn.close()
-            except:
-                pass
-            conn = None
-            return get_db()
-    return conn
+            log.info("Database connected successfully")
+        except psycopg2.Error as e:
+            _mark_db_failure(e)
+            raise DatabaseUnavailable(str(e)) from e
+    return _pool
 
-def get_cursor():
-    c = get_db()
-    if c:
-        return c.cursor()
+
+def _checkout(pool: pg_pool.ThreadedConnectionPool):
+    """從連線池取一條可用的連線；閒置太久被伺服器關掉的連線會換一條新的。"""
+    for _ in range(DB_MAX_CONNECTIONS + 1):
+        try:
+            conn = pool.getconn()
+        except psycopg2.Error as e:
+            _mark_db_failure(e)
+            raise DatabaseUnavailable(str(e)) from e
+        try:
+            conn.autocommit = True
+            with conn.cursor() as c:
+                c.execute("SELECT 1")
+            return conn
+        except psycopg2.Error:
+            pool.putconn(conn, close=True)
+    raise DatabaseUnavailable("無法取得可用的資料庫連線")
+
+
+@contextmanager
+def db_cursor(transaction: bool = False) -> Iterator:
+    """取得 cursor。transaction=True 時整段在同一個交易裡，出錯會整段回滾。"""
+    if time.time() - _last_db_failure < DB_RETRY_COOLDOWN:
+        raise DatabaseUnavailable("資料庫連線冷卻中")
+    pool = _get_pool()
+    if not _conn_slots.acquire(timeout=15):
+        raise DatabaseUnavailable("資料庫忙碌中")
+    conn = None
+    try:
+        conn = _checkout(pool)
+        conn.autocommit = not transaction
+        cur = conn.cursor()
+        try:
+            yield cur
+            if transaction:
+                conn.commit()
+        except Exception:
+            if transaction and not conn.closed:
+                conn.rollback()
+            raise
+        finally:
+            if not cur.closed:
+                cur.close()
+    except psycopg2.OperationalError as e:
+        # 查詢途中連線中斷：這次失敗就好，不進入冷卻
+        log.error("Database error: %s", e)
+        raise DatabaseUnavailable(str(e)) from e
+    finally:
+        if conn is not None:
+            pool.putconn(conn, close=bool(conn.closed))
+        _conn_slots.release()
+
+
+def _lock_group(cur, group_id: str) -> None:
+    """同一個群組的帳務動作排隊執行，避免同時報名造成超額。交易結束時自動解鎖。"""
+    cur.execute("SELECT pg_advisory_xact_lock(1001, hashtext(%s))", (group_id,))
+
+
+# 查某群組設定值的 SQL 片段（群組設定 → 預設設定 → 程式預設）
+def _config_int_sql(key: str, group_expr: str, fallback: int) -> str:
+    return (
+        f"COALESCE((SELECT value::int FROM config c WHERE c.group_id = {group_expr} "
+        f"AND c.key = '{key}'), (SELECT value::int FROM config c WHERE "
+        f"c.group_id = 'default' AND c.key = '{key}'), {fallback})"
+    )
+
+
+_schema_ready = False
+
+
+def ensure_schema() -> None:
+    """啟動時如果資料庫連不上，等第一次收到訊息時再建立資料表與遷移。"""
+    if not _schema_ready and not init_tables():
+        raise DatabaseUnavailable("資料表尚未初始化")
+
+
+def init_tables() -> bool:
+    """建立資料表並執行遷移。整段在一個交易內，失敗就完全不變。"""
+    global _schema_ready
+    try:
+        with db_cursor(transaction=True) as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(1000)")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id TEXT NOT NULL,
+                    group_id TEXT NOT NULL,
+                    name TEXT DEFAULT '',
+                    count INTEGER DEFAULT 0,
+                    last_fetch INTEGER DEFAULT 0,
+                    PRIMARY KEY (user_id, group_id)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS config (
+                    group_id TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT,
+                    PRIMARY KEY (group_id, key)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS signups (
+                    user_id TEXT NOT NULL,
+                    group_id TEXT NOT NULL,
+                    name TEXT DEFAULT '',
+                    count INTEGER DEFAULT 1,
+                    signup_time INTEGER DEFAULT 0,
+                    PRIMARY KEY (user_id, group_id)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS events (
+                    group_id TEXT PRIMARY KEY,
+                    started_at INTEGER DEFAULT 0,
+                    expires_at INTEGER DEFAULT 0,
+                    total_count INTEGER DEFAULT 0
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS yearly_members (
+                    user_id TEXT NOT NULL,
+                    group_id TEXT NOT NULL,
+                    name TEXT DEFAULT '',
+                    PRIMARY KEY (user_id, group_id)
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS group_admins (
+                    group_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    name TEXT DEFAULT '',
+                    added_by TEXT DEFAULT '',
+                    added_at INTEGER DEFAULT 0,
+                    PRIMARY KEY (group_id, user_id)
+                )
+            """)
+            # 舊版欄位調整
+            cur.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS total_count INTEGER DEFAULT 0")
+            cur.execute("ALTER TABLE signups ADD COLUMN IF NOT EXISTS count INTEGER DEFAULT 1")
+            cur.execute("ALTER TABLE signups DROP COLUMN IF EXISTS expires_at")
+
+            # 單價快照遷移：帳單改記「金額」，舊欠款用各群組目前的單價換算一次
+            cur.execute("""
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'users' AND column_name = 'amount'
+            """)
+            if not cur.fetchone():
+                cur.execute("ALTER TABLE users ADD COLUMN amount INTEGER NOT NULL DEFAULT 0")
+                cur.execute(
+                    "UPDATE users u SET amount = COALESCE(u.count, 0) * "
+                    + _config_int_sql("price", "u.group_id", DEFAULT_PRICE)
+                )
+                log.info("Migrated users.amount from count x price")
+            cur.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS price INTEGER")
+            cur.execute(
+                "UPDATE events e SET price = "
+                + _config_int_sql("price", "e.group_id", DEFAULT_PRICE)
+                + " WHERE e.price IS NULL"
+            )
+
+            cur.execute("DELETE FROM config WHERE key = ANY(%s)", (list(LEGACY_CONFIG_KEYS),))
+            for key, value in (
+                ("price", DEFAULT_PRICE),
+                ("max_per_action", DEFAULT_MAX_PER_ACTION),
+                ("fetch_interval", PROFILE_REFRESH_SECONDS),
+                ("signup_limit", DEFAULT_SIGNUP_LIMIT),
+            ):
+                cur.execute(
+                    "INSERT INTO config (group_id, key, value) VALUES ('default', %s, %s) "
+                    "ON CONFLICT DO NOTHING",
+                    (key, str(value)),
+                )
+        _schema_ready = True
+        log.info("Tables initialized successfully")
+        return True
+    except (DatabaseUnavailable, psycopg2.Error) as e:
+        log.error("Init tables error: %s", e)
+        return False
+
+
+# ══════════════════════════════════════════════════════════════════
+# 設定值
+# ══════════════════════════════════════════════════════════════════
+
+def _get_config_int(cur, group_id: str, key: str, fallback: int) -> int:
+    cur.execute("SELECT " + _config_int_sql(key, "%s", fallback), (group_id,))
+    row = cur.fetchone()
+    return int(row[0]) if row else fallback
+
+
+def _set_config(cur, group_id: str, key: str, value) -> None:
+    cur.execute(
+        "INSERT INTO config (group_id, key, value) VALUES (%s, %s, %s) "
+        "ON CONFLICT (group_id, key) DO UPDATE SET value = EXCLUDED.value",
+        (group_id, key, str(value)),
+    )
+
+
+def get_price(group_id: str) -> int:
+    with db_cursor() as cur:
+        return _get_config_int(cur, group_id, "price", DEFAULT_PRICE)
+
+
+def get_signup_limit(group_id: str) -> int:
+    with db_cursor() as cur:
+        return _get_config_int(cur, group_id, "signup_limit", DEFAULT_SIGNUP_LIMIT)
+
+
+def get_max_per_action() -> int:
+    with db_cursor() as cur:
+        return _get_config_int(cur, "default", "max_per_action", DEFAULT_MAX_PER_ACTION)
+
+
+def set_signup_limit(group_id: str, limit: int) -> None:
+    with db_cursor() as cur:
+        _set_config(cur, group_id, "signup_limit", limit)
+
+
+def set_event_duration(group_id: str, hours: int) -> None:
+    """只影響這個群組（舊版會改到所有群組）。"""
+    with db_cursor() as cur:
+        _set_config(cur, group_id, "event_duration", hours)
+
+
+# ══════════════════════════════════════════════════════════════════
+# 使用者與名稱
+# ══════════════════════════════════════════════════════════════════
+
+def get_group_id(event) -> str:
+    source_type = event.source.type
+    if source_type == "group":
+        return event.source.group_id
+    if source_type == "room":
+        return event.source.room_id
+    return "private_" + event.source.user_id
+
+
+def add_user(user_id: str, group_id: str, name: str = "") -> None:
+    with db_cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO users (user_id, group_id, name, count, last_fetch)
+            VALUES (%s, %s, %s, 0, 0)
+            ON CONFLICT (user_id, group_id)
+            DO UPDATE SET name = COALESCE(NULLIF(EXCLUDED.name, ''), users.name)
+            """,
+            (user_id, group_id, name),
+        )
+
+
+def update_user_name(user_id: str, group_id: str, name: str) -> None:
+    with db_cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO users (user_id, group_id, name, count, last_fetch)
+            VALUES (%s, %s, %s, 0, %s)
+            ON CONFLICT (user_id, group_id)
+            DO UPDATE SET name = EXCLUDED.name, last_fetch = EXCLUDED.last_fetch
+            """,
+            (user_id, group_id, name, int(time.time())),
+        )
+
+
+def should_fetch_profile(user_id: str, group_id: str) -> bool:
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT last_fetch FROM users WHERE user_id=%s AND group_id=%s",
+            (user_id, group_id),
+        )
+        row = cur.fetchone()
+        if not row or not row[0]:
+            return True
+        interval = _get_config_int(cur, "default", "fetch_interval", PROFILE_REFRESH_SECONDS)
+        return int(time.time()) - row[0] > interval
+
+
+def get_user_name(user_id: str, group_id: str) -> str:
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT name FROM users WHERE user_id=%s AND group_id=%s", (user_id, group_id)
+        )
+        row = cur.fetchone()
+    return row[0] if row and row[0] else user_id[-4:]
+
+
+def get_user_by_name(name: str, group_id: str) -> str | None:
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT user_id FROM users WHERE name=%s AND group_id=%s", (name, group_id)
+        )
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
+def fetch_profile_name(user_id: str, group_id: str) -> str | None:
+    """從 LINE 取得顯示名稱（群組成員 API 不需要加好友）。"""
+    try:
+        if group_id and not group_id.startswith("private_"):
+            profile = line_bot_api.get_group_member_profile(group_id, user_id)
+        else:
+            profile = line_bot_api.get_profile(user_id)
+        if profile and profile.display_name:
+            return profile.display_name
+    except Exception as e:  # LINE API 失敗時改用資料庫裡的名稱
+        log.warning("[NAME] %s -> %s", user_id[-4:], e)
     return None
 
-def init_tables():
-    cur = get_cursor()
-    if not cur:
-        return False
-    try:
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id TEXT NOT NULL,
-                group_id TEXT NOT NULL,
-                name TEXT DEFAULT '',
-                count INTEGER DEFAULT 0,
-                last_fetch INTEGER DEFAULT 0,
-                PRIMARY KEY (user_id, group_id)
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS config (
-                group_id TEXT NOT NULL,
-                key TEXT NOT NULL,
-                value TEXT,
-                PRIMARY KEY (group_id, key)
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS signups (
-                user_id TEXT NOT NULL,
-                group_id TEXT NOT NULL,
-                name TEXT DEFAULT '',
-                count INTEGER DEFAULT 1,
-                signup_time INTEGER DEFAULT 0,
-                PRIMARY KEY (user_id, group_id)
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS events (
-                group_id TEXT PRIMARY KEY,
-                started_at INTEGER DEFAULT 0,
-                expires_at INTEGER DEFAULT 0,
-                total_count INTEGER DEFAULT 0
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS yearly_members (
-                user_id TEXT NOT NULL,
-                group_id TEXT NOT NULL,
-                name TEXT DEFAULT '',
-                PRIMARY KEY (user_id, group_id)
-            )
-        """)
-        cur.execute("""
-            SELECT column_name FROM information_schema.columns
-            WHERE table_name='events' AND column_name='total_count'
-        """)
-        if not cur.fetchone():
-            cur.execute("ALTER TABLE events ADD COLUMN total_count INTEGER DEFAULT 0")
-        cur.execute("""
-            SELECT column_name FROM information_schema.columns
-            WHERE table_name='signups' AND column_name='expires_at'
-        """)
-        if cur.fetchone():
-            cur.execute("ALTER TABLE signups DROP COLUMN expires_at")
-        cur.execute("""
-            SELECT column_name FROM information_schema.columns
-            WHERE table_name='signups' AND column_name='count'
-        """)
-        if not cur.fetchone():
-            cur.execute("ALTER TABLE signups ADD COLUMN count INTEGER DEFAULT 1")
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES ('default', 'price', '60') ON CONFLICT DO NOTHING")
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES ('default', 'max_per_action', '10') ON CONFLICT DO NOTHING")
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES ('default', 'fetch_interval', '86400') ON CONFLICT DO NOTHING")
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES ('default', 'signup_limit', '10') ON CONFLICT DO NOTHING")
-        print("Tables initialized successfully")
+
+def refresh_user_name(user_id: str, group_id: str, fallback: str = "") -> str:
+    """需要時向 LINE 更新名稱，回傳目前可用的名稱。"""
+    if should_fetch_profile(user_id, group_id):
+        name = fetch_profile_name(user_id, group_id)
+        if name:
+            update_user_name(user_id, group_id, name)
+            return name
+    add_user(user_id, group_id, fallback)
+    return get_user_name(user_id, group_id)
+
+
+def resolve_display_name(user_id: str, group_id: str, stored: str | None) -> str:
+    """名單、帳單用：沒有名稱時才向 LINE 查詢一次。"""
+    if stored and stored != user_id[-4:]:
+        return stored
+    name = fetch_profile_name(user_id, group_id)
+    if name:
+        update_user_name(user_id, group_id, name)
+        return name
+    return stored or user_id[-4:]
+
+
+def fmt_name(name: str) -> str:
+    """維持舊版顯示習慣：4 個字以內不加 @。"""
+    return name if len(name) <= 4 else f"@{name}"
+
+
+# ══════════════════════════════════════════════════════════════════
+# 權限
+# ══════════════════════════════════════════════════════════════════
+
+def is_super_admin(user_id: str) -> bool:
+    return bool(ADMIN_ID) and user_id == ADMIN_ID
+
+
+def is_group_admin(user_id: str, group_id: str) -> bool:
+    if is_super_admin(user_id):
         return True
-    except Exception as e:
-        print(f"Init tables error: {e}")
-        return False
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM group_admins WHERE group_id=%s AND user_id=%s", (group_id, user_id)
+        )
+        return cur.fetchone() is not None
 
-init_tables()
-get_bot_user_id()  # Cache bot user_id at startup
 
-def get_group_id(event):
-    source_type = event.source.type
-    if source_type == 'group':
-        return event.source.group_id
-    elif source_type == 'room':
-        return event.source.room_id
-    else:
-        return 'private_' + event.source.user_id
+def add_group_admin(group_id: str, user_id: str, name: str, added_by: str) -> None:
+    with db_cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO group_admins (group_id, user_id, name, added_by, added_at)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (group_id, user_id) DO UPDATE SET name = EXCLUDED.name
+            """,
+            (group_id, user_id, name, added_by, int(time.time())),
+        )
 
-def clear_group_data(group_id):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("DELETE FROM users WHERE group_id=%s", (group_id,))
+
+def remove_group_admin(group_id: str, user_id: str) -> bool:
+    with db_cursor() as cur:
+        cur.execute(
+            "DELETE FROM group_admins WHERE group_id=%s AND user_id=%s", (group_id, user_id)
+        )
+        return cur.rowcount > 0
+
+
+def get_group_admins(group_id: str) -> list[tuple[str, str]]:
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT user_id, name FROM group_admins WHERE group_id=%s ORDER BY added_at",
+            (group_id,),
+        )
+        return cur.fetchall()
+
+
+# ══════════════════════════════════════════════════════════════════
+# 年繳會員
+# ══════════════════════════════════════════════════════════════════
+
+def is_yearly_member(user_id: str, group_id: str) -> bool:
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM yearly_members WHERE user_id=%s AND group_id=%s", (user_id, group_id)
+        )
+        return cur.fetchone() is not None
+
+
+def add_yearly_member(user_id: str, group_id: str, name: str = "") -> None:
+    with db_cursor() as cur:
+        cur.execute(
+            "INSERT INTO yearly_members (user_id, group_id, name) VALUES (%s, %s, %s) "
+            "ON CONFLICT (user_id, group_id) DO UPDATE SET name = EXCLUDED.name",
+            (user_id, group_id, name),
+        )
+
+
+def remove_yearly_member(user_id: str, group_id: str) -> None:
+    with db_cursor() as cur:
+        cur.execute(
+            "DELETE FROM yearly_members WHERE user_id=%s AND group_id=%s", (user_id, group_id)
+        )
+
+
+def get_yearly_members(group_id: str) -> list[tuple[str, str]]:
+    with db_cursor() as cur:
+        cur.execute("SELECT user_id, name FROM yearly_members WHERE group_id=%s", (group_id,))
+        return cur.fetchall()
+
+
+def remove_all_yearly_members(group_id: str) -> int:
+    with db_cursor() as cur:
+        cur.execute("DELETE FROM yearly_members WHERE group_id=%s", (group_id,))
+        return cur.rowcount
+
+
+# ══════════════════════════════════════════════════════════════════
+# 帳務：開團、報名、扣次數
+# ══════════════════════════════════════════════════════════════════
+
+@dataclass
+class SignupResult:
+    status: str  # ok / no_event / full / not_signed_up / insufficient / active
+    total: int = 0
+    limit: int = 0
+    first_signup: bool = False
+    user_count: int = 0
+    remaining_hours: int = 0
+
+
+def _active_event(cur, group_id: str, now: int) -> tuple[int, int] | None:
+    """回傳進行中活動的 (expires_at, price)，沒有就回傳 None。"""
+    cur.execute("SELECT expires_at, price FROM events WHERE group_id=%s", (group_id,))
+    row = cur.fetchone()
+    if not row or row[0] <= now:
+        return None
+    price = row[1] if row[1] is not None else _get_config_int(
+        cur, group_id, "price", DEFAULT_PRICE
+    )
+    return row[0], price
+
+
+def _event_total(cur, group_id: str) -> int:
+    cur.execute("SELECT COALESCE(SUM(count), 0) FROM signups WHERE group_id=%s", (group_id,))
+    return int(cur.fetchone()[0])
+
+
+def _charge(cur, user_id: str, group_id: str, name: str, n: int, price: int) -> None:
+    """記帳：次數 +n、金額 +n×本場單價（n 可為負數，最低扣到 0）。"""
+    cur.execute(
+        """
+        INSERT INTO users (user_id, group_id, name, count, amount, last_fetch)
+        VALUES (%s, %s, %s, GREATEST(%s, 0), GREATEST(%s, 0), 0)
+        ON CONFLICT (user_id, group_id) DO UPDATE SET
+            count = GREATEST(users.count + %s, 0),
+            amount = GREATEST(users.amount + %s, 0),
+            name = COALESCE(NULLIF(EXCLUDED.name, ''), users.name)
+        """,
+        (user_id, group_id, name, n, n * price, n, n * price),
+    )
+
+
+def open_event(group_id: str, user_id: str, name: str) -> SignupResult:
+    """開團：開團者自動報名 1 人。本場單價在開團時記下。"""
+    now = int(time.time())
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
+        active = _active_event(cur, group_id, now)
+        if active:
+            return SignupResult("active", remaining_hours=(active[0] - now) // 3600)
+        price = _get_config_int(cur, group_id, "price", DEFAULT_PRICE)
+        hours = _get_config_int(cur, group_id, "event_duration", DEFAULT_EVENT_HOURS)
+        cur.execute("DELETE FROM signups WHERE group_id=%s", (group_id,))
+        cur.execute("DELETE FROM events WHERE group_id=%s", (group_id,))
+        cur.execute(
+            "INSERT INTO events (group_id, started_at, expires_at, total_count, price) "
+            "VALUES (%s, %s, %s, 1, %s)",
+            (group_id, now, now + hours * 3600, price),
+        )
+        cur.execute(
+            "INSERT INTO signups (user_id, group_id, name, count, signup_time) "
+            "VALUES (%s, %s, %s, 1, %s)",
+            (user_id, group_id, name, now),
+        )
+        _charge(cur, user_id, group_id, name, 1, price)
+        return SignupResult("ok", total=1, first_signup=True, user_count=1)
+
+
+def add_signup(group_id: str, user_id: str, name: str, n: int) -> SignupResult:
+    """報名 +n。檢查上限與寫入在同一個交易、同一把群組鎖裡，不會超額。"""
+    now = int(time.time())
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
+        active = _active_event(cur, group_id, now)
+        if not active:
+            return SignupResult("no_event")
+        price = active[1]
+        limit = _get_config_int(cur, group_id, "signup_limit", DEFAULT_SIGNUP_LIMIT)
+        total = _event_total(cur, group_id)
+        if total + n > limit:
+            return SignupResult("full", total=total, limit=limit)
+        cur.execute(
+            "SELECT count FROM signups WHERE user_id=%s AND group_id=%s", (user_id, group_id)
+        )
+        row = cur.fetchone()
+        if row is None:
+            cur.execute(
+                "INSERT INTO signups (user_id, group_id, name, count, signup_time) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (user_id, group_id, name, n, now),
+            )
+            user_count = n
+        else:
+            cur.execute(
+                "UPDATE signups SET count = count + %s WHERE user_id=%s AND group_id=%s",
+                (n, user_id, group_id),
+            )
+            user_count = row[0] + n
+        cur.execute(
+            "UPDATE events SET total_count = total_count + %s WHERE group_id=%s", (n, group_id)
+        )
+        _charge(cur, user_id, group_id, name, n, price)
+        return SignupResult(
+            "ok", total=total + n, limit=limit, first_signup=row is None, user_count=user_count
+        )
+
+
+def remove_signup(group_id: str, user_id: str, n: int) -> SignupResult:
+    """扣次數 -n。扣到 0 就從本次名單移除。退回的金額用本場單價計算。"""
+    now = int(time.time())
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
+        active = _active_event(cur, group_id, now)
+        if not active:
+            return SignupResult("no_event")
+        price = active[1]
+        cur.execute(
+            "SELECT count FROM signups WHERE user_id=%s AND group_id=%s", (user_id, group_id)
+        )
+        row = cur.fetchone()
+        if row is None:
+            return SignupResult("not_signed_up")
+        current = row[0] or 0
+        if n > current:
+            return SignupResult("insufficient", user_count=current)
+        if current - n == 0:
+            cur.execute(
+                "DELETE FROM signups WHERE user_id=%s AND group_id=%s", (user_id, group_id)
+            )
+        else:
+            cur.execute(
+                "UPDATE signups SET count = count - %s WHERE user_id=%s AND group_id=%s",
+                (n, user_id, group_id),
+            )
+        cur.execute(
+            "UPDATE events SET total_count = GREATEST(total_count - %s, 0) WHERE group_id=%s",
+            (n, group_id),
+        )
+        _charge(cur, user_id, group_id, "", -n, price)
+        return SignupResult("ok", total=_event_total(cur, group_id), user_count=current - n)
+
+
+def set_price(group_id: str, new_price: int) -> int:
+    """設定單價。進行中的活動一併改成新單價（已報名的人次重新計價），
+    之前場次的欠款不受影響。回傳本場被重新計價的人次。"""
+    now = int(time.time())
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
+        _set_config(cur, group_id, "price", new_price)
+        active = _active_event(cur, group_id, now)
+        if not active or active[1] == new_price:
+            if active:
+                cur.execute("UPDATE events SET price=%s WHERE group_id=%s", (new_price, group_id))
+            return 0
+        diff = new_price - active[1]
+        cur.execute(
+            """
+            UPDATE users u SET amount = GREATEST(u.amount + s.count * %s, 0)
+            FROM signups s
+            WHERE s.group_id = %s AND u.group_id = s.group_id AND u.user_id = s.user_id
+            """,
+            (diff, group_id),
+        )
+        cur.execute("UPDATE events SET price=%s WHERE group_id=%s", (new_price, group_id))
+        return _event_total(cur, group_id)
+
+
+def is_event_active(group_id: str) -> bool:
+    with db_cursor() as cur:
+        return _active_event(cur, group_id, int(time.time())) is not None
+
+
+def get_event_remaining_hours(group_id: str) -> int:
+    now = int(time.time())
+    with db_cursor() as cur:
+        active = _active_event(cur, group_id, now)
+    return (active[0] - now) // 3600 if active else 0
+
+
+def end_event(group_id: str) -> bool:
+    """提早結束活動。帳目保留，只清掉本次名單。"""
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
+        if not _active_event(cur, group_id, int(time.time())):
+            return False
+        cur.execute("DELETE FROM signups WHERE group_id=%s", (group_id,))
+        cur.execute("DELETE FROM events WHERE group_id=%s", (group_id,))
+        return True
+
+
+def get_balance(user_id: str, group_id: str) -> tuple[int, int]:
+    """回傳 (累積次數, 應繳金額)。"""
+    with db_cursor() as cur:
+        cur.execute(
+            "SELECT count, amount FROM users WHERE user_id=%s AND group_id=%s",
+            (user_id, group_id),
+        )
+        row = cur.fetchone()
+    return (row[0] or 0, row[1] or 0) if row else (0, 0)
+
+
+def mark_paid(user_id: str, group_id: str) -> None:
+    with db_cursor() as cur:
+        cur.execute(
+            "UPDATE users SET count=0, amount=0 WHERE user_id=%s AND group_id=%s",
+            (user_id, group_id),
+        )
+
+
+def reset_group(group_id: str) -> None:
+    """重置全部：清空帳目、活動與設定。管理員與年繳名單保留。"""
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
+        cur.execute("UPDATE users SET count=0, amount=0 WHERE group_id=%s", (group_id,))
         cur.execute("DELETE FROM signups WHERE group_id=%s", (group_id,))
         cur.execute("DELETE FROM events WHERE group_id=%s", (group_id,))
         cur.execute("DELETE FROM config WHERE group_id=%s", (group_id,))
-    except:
-        pass
 
-def get_price(group_id):
-    cur = get_cursor()
-    if not cur:
-        return 60
-    try:
-        cur.execute("SELECT value FROM config WHERE group_id=%s AND key='price'", (group_id,))
-        result = cur.fetchone()
-        if result:
-            return int(result[0])
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'price', '60')", (group_id,))
-        return 60
-    except:
-        return 60
 
-def get_max_per_action():
-    cur = get_cursor()
-    if not cur:
-        return 10
-    try:
-        cur.execute("SELECT value FROM config WHERE group_id='default' AND key='max_per_action'")
-        result = cur.fetchone()
-        return int(result[0]) if result else 10
-    except:
-        return 10
+def clear_group_data(group_id: str) -> None:
+    """退出群組前清除這個群組的所有資料。"""
+    with db_cursor(transaction=True) as cur:
+        for table in ("users", "signups", "events", "config", "yearly_members", "group_admins"):
+            cur.execute(f"DELETE FROM {table} WHERE group_id=%s", (group_id,))
 
-def get_event_duration():
-    cur = get_cursor()
-    if not cur:
-        return 30
-    try:
-        cur.execute("SELECT value FROM config WHERE group_id='default' AND key='event_duration'")
-        result = cur.fetchone()
-        if result:
-            return int(result[0])
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES ('default', 'event_duration', '30')")
-        return 30
-    except:
-        return 30
 
-def set_price(group_id, price):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'price', %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, str(price), str(price)))
-    except:
-        pass
+# ══════════════════════════════════════════════════════════════════
+# 訊息組裝
+# ══════════════════════════════════════════════════════════════════
 
-def add_user(user_id, group_id, name=""):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("""
-            INSERT INTO users (user_id, group_id, name, count, last_fetch)
-            VALUES (%s, %s, %s, 0, 0)
-            ON CONFLICT (user_id, group_id) 
-            DO UPDATE SET name = EXCLUDED.name
-        """, (user_id, group_id, name))
-    except:
-        pass
+def build_list_message(group_id: str) -> str:
+    with db_cursor() as cur:
+        cur.execute(
+            """
+            SELECT s.user_id, COALESCE(NULLIF(u.name, ''), s.name), s.count,
+                   y.user_id IS NOT NULL
+            FROM signups s
+            LEFT JOIN users u ON u.user_id = s.user_id AND u.group_id = s.group_id
+            LEFT JOIN yearly_members y ON y.user_id = s.user_id AND y.group_id = s.group_id
+            WHERE s.group_id = %s
+            ORDER BY s.count DESC, s.signup_time
+            """,
+            (group_id,),
+        )
+        rows = cur.fetchall()
+        limit = _get_config_int(cur, group_id, "signup_limit", DEFAULT_SIGNUP_LIMIT)
+    if not rows:
+        return "📋 目前無人報名"
+    lines = ["🏸 打球名單：", ""]
+    for idx, (uid, name, count, yearly) in enumerate(rows, 1):
+        name = resolve_display_name(uid, group_id, name)
+        tag = " [年繳]" if yearly else ""
+        lines.append(f"{idx}. {fmt_name(name)} ({count}人){tag}")
+    lines.append("----------------------")
+    lines.append(f"👥 報名：{sum(r[2] for r in rows)} 人 / 上限：{limit} 人")
+    return "\n".join(lines)
 
-def update_user_name(user_id, group_id, name):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("UPDATE users SET name=%s, last_fetch=%s WHERE user_id=%s AND group_id=%s", (name, int(time.time()), user_id, group_id))
-    except:
-        pass
 
-def should_fetch_profile(user_id, group_id):
-    cur = get_cursor()
-    if not cur:
-        return True
-    try:
-        cur.execute("SELECT last_fetch FROM users WHERE user_id=%s AND group_id=%s", (user_id, group_id))
-        result = cur.fetchone()
-        if not result or result[0] == 0:
-            return True
-        cur.execute("SELECT value FROM config WHERE group_id='default' AND key='fetch_interval'")
-        result2 = cur.fetchone()
-        interval = int(result2[0]) if result2 else 86400
-        return (int(time.time()) - result[0]) > interval
-    except:
-        return True
+def _bill_lines(rows, group_id: str) -> list[str]:
+    lines = []
+    for uid, name, count, amount in rows:
+        name = resolve_display_name(uid, group_id, name)
+        lines.append(f"  {fmt_name(name)}: {count}次 / {amount}元")
+    return lines
 
-def get_user_name(user_id, group_id):
-    cur = get_cursor()
-    if not cur:
-        return user_id[-4:]
-    try:
-        cur.execute("SELECT name FROM users WHERE user_id=%s AND group_id=%s", (user_id, group_id))
-        result = cur.fetchone()
-        if result and result[0]:
-            return result[0]
-        return user_id[-4:]
-    except:
-        return user_id[-4:]
 
-def fetch_group_member_name(user_id, group_id):
-    """Try to fetch user's display name from group member API (works without being friends)."""
-    if not group_id or group_id.startswith('private_'):
-        print(f"[NAME] Skip: private chat or no group_id (uid={user_id[-4:]})")
-        return None
-    try:
-        profile = line_bot_api.get_group_member_profile(group_id, user_id)
-        if profile and profile.display_name:
-            print(f"[NAME] OK: {user_id[-4:]} -> {profile.display_name}")
-            return profile.display_name
-        else:
-            print(f"[NAME] Empty profile for {user_id[-4:]}")
-    except Exception as e:
-        print(f"[NAME] Error: {user_id[-4:]} -> {e}")
-    return None
+_BILL_SQL = """
+    SELECT u.user_id, u.name, u.count, u.amount, u.group_id
+    FROM users u
+    LEFT JOIN yearly_members y ON y.user_id = u.user_id AND y.group_id = u.group_id
+    WHERE y.user_id IS NULL AND (u.amount > 0 OR u.count > 0) {where}
+    ORDER BY u.group_id, u.amount DESC, u.count DESC
+"""
 
-def add_count(user_id, group_id, n=1, name=""):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("""
-            INSERT INTO users (user_id, group_id, name, count, last_fetch)
-            VALUES (%s, %s, %s, %s, 0)
-            ON CONFLICT (user_id, group_id) 
-            DO UPDATE SET count = users.count + EXCLUDED.count
-        """, (user_id, group_id, name, n))
-        cur.execute("""
-            UPDATE signups SET count = count + %s WHERE user_id = %s AND group_id = %s
-        """, (n, user_id, group_id))
-    except:
-        pass
 
-def get_count(user_id, group_id):
-    cur = get_cursor()
-    if not cur:
-        return 0
-    try:
-        cur.execute("SELECT count FROM users WHERE user_id=%s AND group_id=%s", (user_id, group_id))
-        result = cur.fetchone()
-        return result[0] if result else 0
-    except:
-        return 0
+def build_group_bill(group_id: str) -> str:
+    with db_cursor() as cur:
+        cur.execute(_BILL_SQL.format(where="AND u.group_id = %s"), (group_id,))
+        rows = [r[:4] for r in cur.fetchall()]
+    if not rows:
+        return "✅ 目前無欠款"
+    return "\n".join(["📋 群組帳單：", ""] + _bill_lines(rows, group_id))
 
-def get_signup_count_for_user(user_id, group_id):
-    cur = get_cursor()
-    if not cur:
-        return 0
-    try:
-        cur.execute("SELECT count FROM signups WHERE user_id=%s AND group_id=%s", (user_id, group_id))
-        result = cur.fetchone()
-        return result[0] if result else 0
-    except:
-        return 0
 
-def clear_user(user_id, group_id):
-    cur = get_cursor()
-    if not cur:
-        return
+def _group_label(group_id: str) -> str:
+    if group_id.startswith("private_"):
+        return "私聊"
     try:
-        cur.execute("UPDATE users SET count=0 WHERE user_id=%s AND group_id=%s", (user_id, group_id))
-    except:
-        pass
+        return line_bot_api.get_group_summary(group_id).group_name
+    except Exception:
+        return group_id
 
-def clear_all_users(group_id):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("UPDATE users SET count=0 WHERE group_id=%s", (group_id,))
-        cur.execute("UPDATE events SET total_count=0 WHERE group_id=%s", (group_id,))
-    except:
-        pass
 
-def get_all_users(group_id):
-    cur = get_cursor()
-    if not cur:
-        return []
-    try:
-        cur.execute("SELECT user_id, name, count FROM users WHERE group_id=%s", (group_id,))
-        return cur.fetchall()
-    except:
-        return []
+def build_all_bills() -> str:
+    with db_cursor() as cur:
+        cur.execute(_BILL_SQL.format(where=""))
+        rows = cur.fetchall()
+    if not rows:
+        return "✅ 目前無欠款"
+    lines = ["📋 全部帳單（跨所有群組）：", ""]
+    current = None
+    for uid, name, count, amount, gid in rows:
+        if gid != current:
+            current = gid
+            lines.append(f"【{_group_label(gid)}】")
+        lines.extend(_bill_lines([(uid, name, count, amount)], gid))
+    return "\n".join(lines)
 
-def get_user_by_name(name, group_id):
-    cur = get_cursor()
-    if not cur:
-        return None
-    try:
-        cur.execute("SELECT user_id FROM users WHERE name=%s AND group_id=%s", (name, group_id))
-        result = cur.fetchone()
-        if result:
-            return result[0]
-        return None
-    except:
-        return None
 
-def get_group_stats(group_id):
-    cur = get_cursor()
-    if not cur:
-        return 0
-    try:
+def build_status_message(group_id: str) -> str:
+    with db_cursor() as cur:
+        cur.execute("SELECT pg_database_size(current_database())")
+        size_mb = cur.fetchone()[0] / (1024 * 1024)
         cur.execute("SELECT COUNT(*) FROM users WHERE group_id=%s", (group_id,))
         user_count = cur.fetchone()[0]
-        return user_count
-    except:
-        return 0
-
-def get_signup_limit(group_id):
-    cur = get_cursor()
-    if not cur:
-        return 12
-    try:
-        cur.execute("SELECT value FROM config WHERE group_id=%s AND key='signup_limit'", (group_id,))
-        result = cur.fetchone()
-        if result:
-            return int(result[0])
-        cur.execute("SELECT value FROM config WHERE group_id='default' AND key='signup_limit'")
-        result = cur.fetchone()
-        return int(result[0]) if result else 12
-    except:
-        return 12
-
-def is_event_active(group_id):
-    cur = get_cursor()
-    if not cur:
-        return False
-    try:
-        now = int(time.time())
-        cur.execute("SELECT expires_at FROM events WHERE group_id=%s", (group_id,))
-        result = cur.fetchone()
-        return result is not None and result[0] > now
-    except:
-        return False
-
-def get_event_remaining_hours(group_id):
-    cur = get_cursor()
-    if not cur:
-        return 0
-    try:
-        now = int(time.time())
-        cur.execute("SELECT expires_at FROM events WHERE group_id=%s", (group_id,))
-        result = cur.fetchone()
-        if result and result[0] > now:
-            return (result[0] - now) // 3600
-        return 0
-    except:
-        return 0
-
-def coach_open_event(user_id, group_id, user_name, auto_opened=False):
-    conn_local = get_db()
-    if not conn_local:
-        return 0
-    cur = conn_local.cursor()
-    try:
-        now = int(time.time())
-        expires = now + get_event_duration() * 3600
-        cur.execute("DELETE FROM signups WHERE group_id=%s", (group_id,))
-        cur.execute("DELETE FROM events WHERE group_id=%s", (group_id,))
-        cur.execute("""
-            INSERT INTO events (group_id, started_at, expires_at, total_count)
-            VALUES (%s, %s, %s, 1)
-        """, (group_id, now, expires))
-        cur.execute("""
-            INSERT INTO signups (user_id, group_id, name, count, signup_time)
-            VALUES (%s, %s, %s, 0, %s)
-        """, (user_id, group_id, user_name, now))
-        cur.execute("""
-            UPDATE signups SET count = count + 1 WHERE user_id = %s AND group_id = %s
-        """, (user_id, group_id))
-        cur.execute("""
-            INSERT INTO users (user_id, group_id, name, count, last_fetch)
-            VALUES (%s, %s, %s, 1, 0)
-            ON CONFLICT (user_id, group_id)
-            DO UPDATE SET count = users.count + 1, name = EXCLUDED.name
-        """, (user_id, group_id, user_name))
-        if auto_opened:
-            cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'auto_opened', '1') ON CONFLICT (group_id, key) DO UPDATE SET value = '1'", (group_id,))
-        else:
-            cur.execute("DELETE FROM config WHERE group_id=%s AND key='auto_opened'", (group_id,))
-        cur.execute("SELECT total_count FROM events WHERE group_id=%s", (group_id,))
-        result = cur.fetchone()
-        return result[0] if result else 1
-    except Exception as e:
-        print(f"coach_open_event error: {e}")
-        return 1
-
-def is_event_auto_opened(group_id):
-    cur = get_cursor()
-    if not cur:
-        return False
-    try:
-        cur.execute("SELECT value FROM config WHERE group_id=%s AND key='auto_opened'", (group_id,))
-        result = cur.fetchone()
-        return result and result[0] == '1'
-    except:
-        return False
-
-def should_allow_signup(user_id, group_id):
-    if not is_event_auto_opened(group_id):
-        return True
-    if is_yearly_member(user_id, group_id):
-        return True
-    if get_zero_play_open_triggered(group_id):
-        return True
-    
-    days_str = get_zero_play_open_config(group_id, 'zero_play_open_days')
-    time_str = get_zero_play_open_config(group_id, 'zero_play_open_time')
-    
-    if days_str and time_str:
-        taiwan_tz = timezone(timedelta(hours=8))
-        now = datetime.now(taiwan_tz)
-        current_weekday = now.weekday() + 1
-        current_hour = now.hour
-        current_minute = now.minute
-        
-        scheduled_days = [int(d.strip()) for d in days_str.split(',') if d.strip().isdigit()]
-        if current_weekday in scheduled_days:
-            time_parts = time_str.split(':')
-            target_hour = int(time_parts[0])
-            target_minute = int(time_parts[1])
-            
-            if current_hour > target_hour or (current_hour == target_hour and current_minute >= target_minute):
-                return True
-            else:
-                remaining_mins = target_minute - current_minute
-                if current_hour < target_hour:
-                    remaining_mins = (target_hour - current_hour - 1) * 60 + (60 - current_minute) + target_minute
-                return False, remaining_mins
-    
-    return False
-
-def add_total_count(group_id, n):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("""
-            UPDATE events SET total_count = total_count + %s WHERE group_id = %s
-        """, (n, group_id))
-    except:
-        pass
-
-def get_total_count(group_id):
-    cur = get_cursor()
-    if not cur:
-        return 0
-    try:
-        cur.execute("SELECT COALESCE(SUM(count), 0) FROM signups WHERE group_id=%s", (group_id,))
-        result = cur.fetchone()
-        return result[0] if result else 0
-    except:
-        return 0
-
-def clear_signups(group_id):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("DELETE FROM signups WHERE group_id=%s", (group_id,))
-    except:
-        pass
-
-def get_signup_count(group_id):
-    cur = get_cursor()
-    if not cur:
-        return 0
-    try:
-        cur.execute("SELECT COUNT(*) FROM signups WHERE group_id=%s", (group_id,))
-        return cur.fetchone()[0]
-    except:
-        return 0
-
-def is_signed_up(user_id, group_id):
-    cur = get_cursor()
-    if not cur:
-        return False
-    try:
-        cur.execute("SELECT 1 FROM signups WHERE user_id=%s AND group_id=%s", (user_id, group_id))
-        return cur.fetchone() is not None
-    except:
-        return False
-
-def is_yearly_member(user_id, group_id):
-    cur = get_cursor()
-    if not cur:
-        return False
-    try:
-        cur.execute("SELECT 1 FROM yearly_members WHERE user_id=%s AND group_id=%s", (user_id, group_id))
-        return cur.fetchone() is not None
-    except:
-        return False
-
-def add_yearly_member(user_id, group_id, name=""):
-    cur = get_cursor()
-    if not cur:
-        return False
-    try:
-        cur.execute("INSERT INTO yearly_members (user_id, group_id, name) VALUES (%s, %s, %s) ON CONFLICT (user_id, group_id) DO UPDATE SET name = %s", (user_id, group_id, name, name))
-        return True
-    except:
-        return False
-
-def remove_yearly_member(user_id, group_id):
-    cur = get_cursor()
-    if not cur:
-        return False
-    try:
-        cur.execute("DELETE FROM yearly_members WHERE user_id=%s AND group_id=%s", (user_id, group_id))
-        return True
-    except:
-        return False
-
-def get_yearly_members(group_id):
-    cur = get_cursor()
-    if not cur:
-        return []
-    try:
-        cur.execute("SELECT user_id, name FROM yearly_members WHERE group_id=%s", (group_id,))
-        return cur.fetchall()
-    except:
-        return []
-
-def get_auto_open_config(group_id, key):
-    cur = get_cursor()
-    if not cur:
-        return None
-    try:
-        cur.execute("SELECT value FROM config WHERE group_id=%s AND key=%s", (group_id, key))
-        result = cur.fetchone()
-        return result[0] if result else None
-    except:
-        return None
-
-def set_auto_open_config(group_id, key, value):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, %s, %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, key, value, value))
-    except:
-        pass
-
-def get_groups_with_auto_open():
-    cur = get_cursor()
-    if not cur:
-        return []
-    try:
-        cur.execute("SELECT DISTINCT group_id FROM config WHERE key = 'auto_open_days'")
-        return [row[0] for row in cur.fetchall()]
-    except:
-        return []
-
-def should_auto_open(group_id):
-    taiwan_tz = timezone(timedelta(hours=8))
-    now = datetime.now(taiwan_tz)
-    current_weekday = now.weekday() + 1
-    
-    days_str = get_auto_open_config(group_id, 'auto_open_days')
-    print(f"[AUTO_OPEN] should_auto_open - group: {group_id[:8] if group_id else 'none'}..., days: {days_str}")
-    if not days_str:
-        return False
-    
-    scheduled_days = [int(d.strip()) for d in days_str.split(',') if d.strip().isdigit()]
-    print(f"[AUTO_OPEN] current weekday: {current_weekday}, scheduled: {scheduled_days}")
-    if current_weekday not in scheduled_days:
-        return False
-    
-    time_str = get_auto_open_config(group_id, 'auto_open_time')
-    print(f"[AUTO_OPEN] time: {time_str}")
-    if not time_str:
-        return False
-    
-    try:
-        time_parts = time_str.split(':')
-        target_hour = int(time_parts[0])
-        target_minute = int(time_parts[1])
-        current_hour = now.hour
-        current_minute = now.minute
-        
-        window_end = target_minute + 30
-        print(f"[AUTO_OPEN] target: {target_hour}:{target_minute:02d}, current: {current_hour}:{current_minute:02d}, window_end: {window_end}")
-        in_window = False
-        if window_end >= 60:
-            next_hour = (target_hour + 1) % 24
-            if (current_hour == target_hour and current_minute >= target_minute) or \
-               (current_hour == next_hour and current_minute <= window_end - 60):
-                in_window = True
-        else:
-            if current_hour == target_hour and target_minute <= current_minute <= window_end:
-                in_window = True
-        
-        if not in_window:
-            if current_hour > target_hour or (current_hour == target_hour and current_minute > target_minute):
-                if current_hour < target_hour + 2:
-                    in_window = True
-                    print(f"[AUTO_OPEN] catch-up: time passed but within 2 hours")
-        
-        print(f"[AUTO_OPEN] in_window: {in_window}")
-        return in_window
-    except:
-        return False
-
-def get_zero_play_open_config(group_id, key):
-    cur = get_cursor()
-    if not cur:
-        return None
-    try:
-        cur.execute("SELECT value FROM config WHERE group_id=%s AND key=%s", (group_id, key))
-        result = cur.fetchone()
-        return result[0] if result else None
-    except:
-        return None
-
-def set_zero_play_open_config(group_id, key, value):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, %s, %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, key, value, value))
-    except:
-        pass
-
-def get_zero_play_open_triggered(group_id):
-    cur = get_cursor()
-    if not cur:
-        return False
-    try:
-        cur.execute("SELECT value FROM config WHERE group_id=%s AND key='zero_play_open_triggered'", (group_id,))
-        result = cur.fetchone()
-        return result and result[0] == '1'
-    except:
-        return False
-
-def set_zero_play_open_triggered(group_id, value):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        if value:
-            cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'zero_play_open_triggered', '1') ON CONFLICT (group_id, key) DO UPDATE SET value = '1'", (group_id,))
-        else:
-            cur.execute("DELETE FROM config WHERE group_id=%s AND key='zero_play_open_triggered'", (group_id,))
-    except:
-        pass
-
-def get_schedule_config(group_id, key):
-    cur = get_cursor()
-    if not cur:
-        return None
-    try:
-        cur.execute("SELECT value FROM config WHERE group_id=%s AND key=%s", (group_id, key))
-        result = cur.fetchone()
-        return result[0] if result else None
-    except:
-        return None
-
-def set_schedule_config(group_id, key, value):
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, %s, %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, key, value, value))
-    except:
-        pass
-
-def get_groups_with_schedule():
-    cur = get_cursor()
-    if not cur:
-        return []
-    try:
-        cur.execute("SELECT DISTINCT group_id FROM config WHERE key = 'schedule_days'")
-        return [row[0] for row in cur.fetchall()]
-    except:
-        return []
-
-def should_auto_schedule(group_id):
-    taiwan_tz = timezone(timedelta(hours=8))
-    now = datetime.now(taiwan_tz)
-    current_weekday = now.weekday() + 1
-    
-    days_str = get_schedule_config(group_id, 'schedule_days')
-    if not days_str:
-        return False
-    
-    scheduled_days = [int(d.strip()) for d in days_str.split(',') if d.strip().isdigit()]
-    if current_weekday not in scheduled_days:
-        return False
-    
-    time_str = get_schedule_config(group_id, 'schedule_time')
-    if not time_str:
-        return False
-    
-    try:
-        time_parts = time_str.split(':')
-        target_hour = int(time_parts[0])
-        target_minute = int(time_parts[1])
-        current_hour = now.hour
-        current_minute = now.minute
-        
-        window_end = target_minute + 30
-        in_window = False
-        if window_end >= 60:
-            next_hour = (target_hour + 1) % 24
-            if (current_hour == target_hour and current_minute >= target_minute) or \
-               (current_hour == next_hour and current_minute <= window_end - 60):
-                in_window = True
-        else:
-            if current_hour == target_hour and target_minute <= current_minute <= window_end:
-                in_window = True
-        
-        if not in_window:
-            if current_hour > target_hour or (current_hour == target_hour and current_minute > target_minute):
-                if current_hour < target_hour + 2:
-                    in_window = True
-        
-        return in_window
-    except:
-        return False
-
-def get_active_groups():
-    cur = get_cursor()
-    if not cur:
-        return []
-    try:
-        now = int(time.time())
-        cur.execute("SELECT group_id FROM events WHERE expires_at > %s", (now,))
-        all_groups = [row[0] for row in cur.fetchall()]
-        # Filter out private chats (they start with 'private_')
-        return [g for g in all_groups if not g.startswith('private_')]
-    except:
-        return []
-
-def build_list_message(group_id):
-    cur = get_cursor()
-    if not cur:
-        return None
-    if not is_event_active(group_id):
-        return None
-    cur.execute("""
-        SELECT s.user_id, COALESCE(u.name, s.name), COALESCE(s.count, 0)
-        FROM signups s
-        LEFT JOIN users u ON s.user_id = u.user_id AND s.group_id = u.group_id
-        WHERE s.group_id = %s
-        ORDER BY COALESCE(s.count, 0) DESC
-    """, (group_id,))
-    rows = cur.fetchall()
-    
-    if not rows:
-        return "📋 目前无人报名"
-    
-    total_count = sum(r[2] for r in rows)
-    limit = get_signup_limit(group_id)
-    msg = "🏀 打球名单：\n\n"
-    for idx, (uid, name, count) in enumerate(rows, 1):
-        if not name or len(name) <= 4:
-            cur.execute("SELECT name FROM signups WHERE user_id=%s AND group_id=%s", (uid, group_id))
-            signup_row = cur.fetchone()
-            if signup_row and signup_row[0] and len(signup_row[0]) > 4:
-                name = signup_row[0]
-            else:
-                api_name = fetch_group_member_name(uid, group_id)
-                if api_name:
-                    name = api_name
-        if not name:
-            name = uid[-4:]
-        display_name = name
-        name_prefix = "" if len(name) <= 4 else "@"
-        member_tag = " [年缴]" if is_yearly_member(uid, group_id) else ""
-        msg += f"{idx}. {name_prefix}{display_name} ({count}人){member_tag}\n"
-    msg += "----------------------\n"
-    msg += f"👥 报名：{total_count} 人 / 上限：{limit} 人"
+        price = _get_config_int(cur, group_id, "price", DEFAULT_PRICE)
+        limit = _get_config_int(cur, group_id, "signup_limit", DEFAULT_SIGNUP_LIMIT)
+        hours = _get_config_int(cur, group_id, "event_duration", DEFAULT_EVENT_HOURS)
+        total = _event_total(cur, group_id)
+    remaining = get_event_remaining_hours(group_id)
+    active = is_event_active(group_id)
+    msg = (
+        "📊 系統狀態：\n\n"
+        f"💾 資料庫使用：{size_mb:.1f} MB\n\n"
+        "👥 目前群組：\n"
+        f"   活動：{'已開啟（剩餘 ' + str(remaining) + ' 小時）' if active else '未開啟'}\n"
+        f"   報名人數：{total if active else 0} / {limit} 人\n"
+        f"   登記用戶：{user_count} 人\n"
+        f"   目前單價：{price} 元\n"
+        f"   活動時間：{hours} 小時"
+    )
+    if size_mb > 450:
+        msg += "\n\n⚠️ 警告：資料庫使用量接近免費方案上限（500 MB）！"
     return msg
 
-def auto_end_event(group_id):
-    cur = get_cursor()
-    if not cur:
-        return False
-    try:
-        cur.execute("DELETE FROM signups WHERE group_id=%s", (group_id,))
-        cur.execute("DELETE FROM events WHERE group_id=%s", (group_id,))
-        set_zero_play_open_triggered(group_id, False)
-        return True
-    except:
-        return False
 
-def run_auto_schedule():
-    taiwan_tz = timezone(timedelta(hours=8))
-    today_str = datetime.now(taiwan_tz).strftime("%Y-%m-%d")
-    groups = get_groups_with_schedule()
-    print(f"[SCHEDULE] run_auto_schedule called, groups: {len(groups)}")
-    for group_id in groups:
+def build_help_message(user_id: str, group_id: str) -> str:
+    lines = [
+        "📋 記帳機器人指令：",
+        "",
+        "【指令】",
+        "今天打球+1 / 明天打球+1：開團",
+        "+ / +N：報名（最多 10 次）",
+        "- / -N：扣次數",
+        "查帳：查看自己的帳目",
+        "群組帳單：查看當前群組所有欠款",
+        "名單：查看本次報名名單",
+        "管理員名單：查看本群組管理員",
+    ]
+    if is_group_admin(user_id, group_id):
+        lines += [
+            "",
+            "【管理員指令】",
+            "設定單價 [數字]（進行中的活動一併調整，之前場次不受影響）",
+            "設定報名人數上限 [數字]",
+            "設定活動時間 [小時]",
+            "@人 +N / -N：替他人記錄",
+            "已繳 @人：清除帳目（可一次 @多人，自己用「我」）",
+            "年繳加入 / 年繳移除 @人：管理年繳會員（自己用「我」）",
+            "年繳名單：查看年繳會員",
+            "年繳全部移除：移除所有年繳會員",
+            "管理員加入 / 管理員移除 @人：管理本群組管理員",
+            "活動結束：提早結束活動",
+        ]
+    if is_super_admin(user_id):
+        lines += [
+            "",
+            "【超級管理員指令】",
+            "重置全部：清除本群組所有紀錄資料",
+            "全部帳單：查看所有群組的欠款",
+            "退出群組：清除資料並退出",
+            "狀態：查看系統狀態",
+        ]
+    return "\n".join(lines)
+
+
+# ══════════════════════════════════════════════════════════════════
+# LINE 事件處理
+# ══════════════════════════════════════════════════════════════════
+
+_bot_user_id: str | None = None
+
+
+def get_bot_user_id() -> str | None:
+    global _bot_user_id
+    if _bot_user_id is None:
         try:
-            last_trigger = get_auto_trigger_date(group_id, 'auto_schedule_triggered_date')
-            if last_trigger == today_str:
-                print(f"[SCHEDULE] {group_id[:8]}... already triggered today")
-                continue
-            if not is_event_active(group_id):
-                print(f"[SCHEDULE] {group_id[:8]}... no active event")
-                continue
-            if not should_auto_schedule(group_id):
-                print(f"[SCHEDULE] {group_id[:8]}... should_auto_schedule = False")
-                continue
-            
-            print(f"[SCHEDULE] Triggering for {group_id[:8]}...")
-            list_msg = build_list_message(group_id)
-            if list_msg:
-                end_msg = list_msg + "\n\n✅ 活动已结束（自动排程）"
-                print(f"[SCHEDULE] Sending list message to {group_id[:8]}...")
-                line_bot_api.push_message(group_id, TextSendMessage(text=end_msg))
-                print(f"[SCHEDULE] List message sent OK to {group_id[:8]}...")
-            time.sleep(0.5)
-            auto_end_event(group_id)
-            set_auto_trigger_date(group_id, 'auto_schedule_triggered_date')
-            time.sleep(0.5)
+            _bot_user_id = line_bot_api.get_bot_info().user_id
         except Exception as e:
-            print(f"[SCHEDULE] Error for {group_id[:8]}...: {type(e).__name__}: {e}")
+            log.warning("[BOT_ID] %s", e)
+    return _bot_user_id
 
-def atomic_signup(user_id, group_id, name=""):
-    cur = get_cursor()
-    if not cur:
-        return False
+
+def reply(reply_token: str, text: str) -> None:
+    line_bot_api.reply_message(reply_token, TextSendMessage(text=text))
+
+
+def parse_delta(text: str, sign: str) -> int:
+    """'+' → 1、'+5' → 5；格式錯誤回傳 0。"""
+    if text == sign:
+        return 1
     try:
-        now = int(time.time())
-        cur.execute("""
-            WITH event_check AS (
-                SELECT expires_at FROM events WHERE group_id=%s
-            ),
-            limit_check AS (
-                SELECT COALESCE((
-                    SELECT value::int FROM config
-                    WHERE group_id=%s AND key='signup_limit'
-                ), COALESCE((
-                    SELECT value::int FROM config
-                    WHERE group_id='default' AND key='signup_limit'
-                ), 10)) AS lim
-            ),
-            count_check AS (
-                SELECT COALESCE(SUM(count), 0)::int AS cnt FROM signups WHERE group_id=%s
-            ),
-            decision AS (
-                SELECT
-                    (SELECT expires_at FROM event_check) AS expires_at,
-                    (SELECT lim FROM limit_check) AS lim,
-                    (SELECT cnt FROM count_check) AS cnt
-            )
-            SELECT
-                CASE
-                    WHEN (SELECT expires_at FROM decision) IS NULL THEN 'no_event'
-                    WHEN (SELECT expires_at FROM decision) <= %s THEN 'expired'
-                    WHEN (SELECT cnt FROM decision) >= (SELECT lim FROM decision) THEN 'full'
-                    ELSE 'ok'
-                END AS result
-        """, (group_id, group_id, group_id, now))
-        result = cur.fetchone()
-        if not result or result[0] != 'ok':
-            return False
-        cur.execute("""
-            INSERT INTO signups (user_id, group_id, name, count, signup_time)
-            VALUES (%s, %s, %s, 0, %s)
-            ON CONFLICT (user_id, group_id)
-            DO UPDATE SET name = EXCLUDED.name, count = 0
-        """, (user_id, group_id, name, now))
-        return True
-    except Exception as e:
-        print(f"atomic_signup error: {e}")
+        return int(text[len(sign):])
+    except ValueError:
+        return 0
+
+
+def _mentionees(event) -> list:
+    mention = getattr(event.message, "mention", None)
+    if not mention or not getattr(mention, "mentionees", None):
+        return []
+    bot_id = get_bot_user_id()
+    return [
+        m for m in mention.mentionees
+        if getattr(m, "user_id", None) and m.user_id != bot_id
+    ]
+
+
+def strip_mentions(event, text: str) -> str:
+    """移除訊息裡的 @提及，只留下指令文字。"""
+    mention = getattr(event.message, "mention", None)
+    if mention and getattr(mention, "mentionees", None):
+        spans = sorted(
+            (m for m in mention.mentionees
+             if getattr(m, "index", None) is not None and getattr(m, "length", None)),
+            key=lambda m: m.index, reverse=True,
+        )
+        for m in spans:
+            text = text[:m.index] + text[m.index + m.length:]
+    text = re.sub(r"@[^\s@]+", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def collect_targets(event, command: str, text: str, user_id: str, user_name: str,
+                    group_id: str) -> list[tuple[str, str]]:
+    """取得指令的對象：被 @ 的人、「我」（自己），或直接打的名字。"""
+    targets: list[tuple[str, str]] = []
+    seen = set()
+    for m in _mentionees(event):
+        if m.user_id in seen:
+            continue
+        seen.add(m.user_id)
+        targets.append((m.user_id, refresh_user_name(m.user_id, group_id)))
+    rest = text[len(command):].split()
+    if "我" in rest and user_id not in seen:
+        targets.append((user_id, user_name))
+        seen.add(user_id)
+        rest = [w for w in rest if w != "我"]
+    if not targets and rest:
+        name = " ".join(rest).lstrip("@")
+        uid = get_user_by_name(name, group_id)
+        if uid:
+            targets.append((uid, name))
+    return targets
+
+
+def _signup_reply(result: SignupResult, target_name: str | None = None) -> str:
+    if result.first_signup:
+        who = f"（{fmt_name(target_name)}）" if target_name else ""
+        return f"報名成功{who}，累計人數 {result.total} 人"
+    return f"✅ 累計人數 {result.total} 人"
+
+
+def _minus_reply(result: SignupResult, target_name: str | None = None) -> str:
+    if result.user_count == 0:
+        who = f"（{fmt_name(target_name)}）" if target_name else ""
+        return f"本次不報名{who}，累計人數 {result.total} 人"
+    return f"✅ 累計人數 {result.total} 人"
+
+
+def handle_admin_mention_delta(event, user_id: str, group_id: str, reply_token: str) -> bool:
+    """管理員「@人 +N / @人 -N」。有處理就回傳 True。"""
+    targets = _mentionees(event)
+    if not targets:
+        return False
+    target = targets[0]
+    rest = event.message.text
+    for m in sorted(targets, key=lambda m: getattr(m, "index", 0) or 0, reverse=True):
+        if getattr(m, "index", None) is not None and getattr(m, "length", None):
+            rest = rest[:m.index] + rest[m.index + m.length:]
+    rest = rest.strip()
+    if not rest.startswith(("+", "-")):
+        return False
+    sign = rest[0]
+    n = parse_delta(rest, sign)
+    if n <= 0:
         return False
 
-def get_mentioned_users(event, exclude_id=None):
-    mentioned = []
-    group_id = get_group_id(event)
-    mention = getattr(event.message, 'mention', None)
-    if mention and hasattr(mention, 'mentionees'):
-        for m in mention.mentionees:
-            if m.user_id and m.user_id != exclude_id:
-                name = get_user_name(m.user_id, group_id)
-                try:
-                    if should_fetch_profile(m.user_id, group_id):
-                        profile = line_bot_api.get_profile(m.user_id)
-                        name = profile.display_name
-                        add_user(m.user_id, group_id, name)
-                        update_user_name(m.user_id, group_id, name)
-                    else:
-                        add_user(m.user_id, group_id, name)
-                except:
-                    add_user(m.user_id, group_id, name)
-                mentioned.append((m.user_id, name))
-    return mentioned, group_id
+    fallback = ""
+    if getattr(target, "index", None) is not None and getattr(target, "length", None):
+        fallback = event.message.text[target.index:target.index + target.length].lstrip("@").strip()
+    target_name = refresh_user_name(target.user_id, group_id, fallback)
 
-def get_auto_trigger_date(group_id, key):
-    cur = get_cursor()
-    if not cur:
+    if sign == "+":
+        result = add_signup(group_id, target.user_id, target_name, n)
+        if result.status == "no_event":
+            reply(reply_token, "活動尚未開始")
+        elif result.status == "full":
+            reply(reply_token, f"⚠️ 人數已滿（{result.total}/{result.limit}），無法報名")
+        else:
+            reply(reply_token, _signup_reply(result, target_name))
+    else:
+        result = remove_signup(group_id, target.user_id, n)
+        if result.status == "no_event":
+            reply(reply_token, "⚠️ 活動尚未開始或已結束")
+        elif result.status == "not_signed_up":
+            reply(reply_token, f"{fmt_name(target_name)} 尚未報到")
+        elif result.status == "insufficient":
+            reply(reply_token, f"⚠️ 次數不足，{fmt_name(target_name)} 目前最多可扣 {result.user_count} 次")
+        else:
+            reply(reply_token, _minus_reply(result, target_name))
+    return True
+
+
+def _parse_int_arg(text: str) -> int | None:
+    try:
+        return int(text.split()[-1])
+    except (ValueError, IndexError):
         return None
-    try:
-        cur.execute("SELECT value FROM config WHERE group_id=%s AND key=%s", (group_id, key))
-        result = cur.fetchone()
-        return result[0] if result else None
-    except:
-        return None
-
-def set_auto_trigger_date(group_id, key):
-    taiwan_tz = timezone(timedelta(hours=8))
-    today_str = datetime.now(taiwan_tz).strftime("%Y-%m-%d")
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, %s, %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, key, today_str, today_str))
-    except:
-        pass
-
-def run_auto_open():
-    taiwan_tz = timezone(timedelta(hours=8))
-    today_str = datetime.now(taiwan_tz).strftime("%Y-%m-%d")
-    groups = get_groups_with_auto_open()
-    print(f"[AUTO_OPEN] run_auto_open called, groups: {len(groups)}")
-    for group_id in groups:
-        last_trigger = get_auto_trigger_date(group_id, 'auto_open_triggered_date')
-        if last_trigger == today_str:
-            print(f"[AUTO_OPEN] {group_id[:8]}... already triggered today")
-            continue
-        should_trigger = should_auto_open(group_id)
-        print(f"[AUTO_OPEN] should_auto_open({group_id[:8]}...) = {should_trigger}")
-        if not should_trigger:
-            continue
-        if is_event_active(group_id):
-            print(f"[AUTO_OPEN] Event already active for {group_id[:8]}...")
-            continue
-        try:
-            count = coach_open_event(ADMIN_ID, group_id, "系統", auto_opened=True)
-            set_auto_trigger_date(group_id, 'auto_open_triggered_date')
-            print(f"[AUTO_OPEN] Event opened, count: {count}")
-            line_bot_api.push_message(group_id, TextSendMessage(text=f"🏀 活動已自動開啟（系統），報名成功，累計人數 {count} 人"))
-            print(f"[AUTO_OPEN] Push message sent OK to {group_id[:8]}...")
-        except Exception as e:
-            print(f"[AUTO_OPEN] Push failed for {group_id[:8]}...: {type(e).__name__}: {e}")
-
-def check_and_trigger_zero_play():
-    taiwan_tz = timezone(timedelta(hours=8))
-    now = datetime.now(taiwan_tz)
-    current_weekday = now.weekday() + 1
-    current_hour = now.hour
-    current_minute = now.minute
-    
-    cur = get_cursor()
-    if not cur:
-        return
-    try:
-        cur.execute("SELECT DISTINCT group_id FROM config WHERE key = 'zero_play_open_days'")
-        groups = [row[0] for row in cur.fetchall()]
-    except:
-        groups = []
-    
-    print(f"[ZERO_PLAY] check_and_trigger_zero_play called, groups: {len(groups)}")
-    
-    for group_id in groups:
-        try:
-            if not is_event_active(group_id):
-                print(f"[ZERO_PLAY] {group_id[:8]}... no active event")
-                continue
-            if get_zero_play_open_triggered(group_id):
-                print(f"[ZERO_PLAY] {group_id[:8]}... already triggered")
-                continue
-            
-            days_str = get_zero_play_open_config(group_id, 'zero_play_open_days')
-            time_str = get_zero_play_open_config(group_id, 'zero_play_open_time')
-            print(f"[ZERO_PLAY] {group_id[:8]}... days: {days_str}, time: {time_str}")
-            
-            if not days_str or not time_str:
-                continue
-            
-            scheduled_days = [int(d.strip()) for d in days_str.split(',') if d.strip().isdigit()]
-            if current_weekday not in scheduled_days:
-                print(f"[ZERO_PLAY] {group_id[:8]}... weekday {current_weekday} not in {scheduled_days}")
-                continue
-            
-            time_parts = time_str.split(':')
-            target_hour = int(time_parts[0])
-            target_minute = int(time_parts[1])
-            
-            window_end = target_minute + 30
-            print(f"[ZERO_PLAY] {group_id[:8]}... target: {target_hour}:{target_minute:02d}, current: {current_hour}:{current_minute:02d}, window_end: {window_end}")
-            in_window = False
-            if window_end >= 60:
-                next_hour = (target_hour + 1) % 24
-                if (current_hour == target_hour and current_minute >= target_minute) or \
-                   (current_hour == next_hour and current_minute <= window_end - 60):
-                    in_window = True
-            else:
-                if current_hour == target_hour and target_minute <= current_minute <= window_end:
-                    in_window = True
-            
-            if not in_window:
-                if current_hour > target_hour or (current_hour == target_hour and current_minute > target_minute):
-                    if current_hour < target_hour + 2:
-                        in_window = True
-                        print(f"[ZERO_PLAY] catch-up: time passed but within 2 hours")
-            
-            print(f"[ZERO_PLAY] {group_id[:8]}... in_window: {in_window}")
-            if in_window:
-                set_zero_play_open_triggered(group_id, True)
-                print(f"[ZERO_PLAY] Triggering zero play open for {group_id[:8]}...")
-                try:
-                    line_bot_api.push_message(group_id, TextSendMessage(text="🎉 零打報名+1！現在所有人都可以報名了！"))
-                    print(f"[ZERO_PLAY] Push message sent OK to {group_id[:8]}...")
-                except Exception as e:
-                    print(f"[ZERO_PLAY] Push failed for {group_id[:8]}...: {type(e).__name__}: {e}")
-        except Exception as e:
-            print(f"[ZERO_PLAY] Error for {group_id[:8]}...: {e}")
-
-@app.head("/")
-async def health_check_head(background_tasks: BackgroundTasks):
-    background_tasks.add_task(run_all_auto_tasks)
-    return "OK"
-
-def run_all_auto_tasks():
-    try:
-        run_auto_schedule()
-    except Exception as e:
-        print(f"[AUTO] Schedule error: {e}")
-    try:
-        run_auto_open()
-    except Exception as e:
-        print(f"[AUTO] Open error: {e}")
-    try:
-        check_and_trigger_zero_play()
-    except Exception as e:
-        print(f"[AUTO] Zero play error: {e}")
-
-@app.get("/")
-async def health_check(background_tasks: BackgroundTasks):
-    background_tasks.add_task(run_all_auto_tasks)
-    return "OK"
-
-@app.get("/me")
-async def bot_me():
-    uid = get_bot_user_id()
-    return {"bot_user_id": uid}
-
-@handler.add(JoinEvent)
-def handle_join(event):
-    reply_token = event.reply_token
-    msg = """大家好！我是記帳機器人，專門用來管理球場活動報名和記帳。
-
-有任何問題請輸入「幫助」查看完整指令列表！"""
-    line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
-
-@app.head("/callback")
-async def callback_head():
-    return "OK"
-
-@app.post("/callback")
-async def callback(request: Request):
-    body = await request.body()
-    signature = request.headers.get("X-Line-Signature", "")
-
-    try:
-        handler.handle(body.decode(), signature)
-    except InvalidSignatureError:
-        return "Invalid signature"
-    except Exception as e:
-        print(f"Error: {e}")
-        return "Error"
-
-    return "OK"
-
-def run_bot_test(group_id, reply_token, price):
-    TEST_A = "TEST_USER_A"
-    TEST_B = "TEST_USER_B"
-    TEST_C = "TEST_USER_C"
-    NAME_A = "測試A"
-    NAME_B = "測試B"
-    NAME_C = "測試C"
-
-    results = []
-    passed = 0
-    failed = 0
-
-    def check(name, condition, detail=""):
-        nonlocal passed, failed
-        if condition:
-            results.append(f"✅ {name}" + (f"：{detail}" if detail else ""))
-            passed += 1
-        else:
-            results.append(f"❌ {name}" + (f"：{detail}" if detail else ""))
-            failed += 1
-
-    def end_event_test():
-        cur = get_cursor()
-        if cur:
-            cur.execute("DELETE FROM signups WHERE group_id=%s", (group_id,))
-            cur.execute("DELETE FROM events WHERE group_id=%s", (group_id,))
-
-    def do_minus(uid, gid, n):
-        """扣除 n 次，若扣到 0 則從 signups 刪除"""
-        cur = get_cursor()
-        if not cur:
-            return
-        current = get_signup_count_for_user(uid, gid)
-        cur.execute("UPDATE users SET count = GREATEST(count - %s, 0) WHERE user_id=%s AND group_id=%s", (n, uid, gid))
-        cur.execute("UPDATE events SET total_count = GREATEST(total_count - %s, 0) WHERE group_id=%s", (n, gid))
-        if current - n <= 0:
-            cur.execute("DELETE FROM signups WHERE user_id=%s AND group_id=%s", (uid, gid))
-        else:
-            cur.execute("UPDATE signups SET count = GREATEST(count - %s, 0) WHERE user_id=%s AND group_id=%s", (n, uid, gid))
-
-    try:
-        # ── 清除 ──────────────────────────────────────────
-        clear_group_data(group_id)
-
-        # ═══════════════════════════════════════════════════
-        # Phase 0：活動開始前
-        # ═══════════════════════════════════════════════════
-        results.append("\n【Phase 0 - 活動開始前】")
-
-        # 1. +1 被拒
-        check("+1 拒絕", not is_event_active(group_id), "活動尚未開始")
-        # 2. -1 被拒
-        check("-1 拒絕", not is_event_active(group_id), "活動尚未開始")
-        # 3. 查帳 A
-        count_a = get_count(TEST_A, group_id)
-        check("查帳 A", count_a == 0, f"{count_a}次 {count_a*price}元 正確")
-        # 4. 查帳 B
-        count_b = get_count(TEST_B, group_id)
-        check("查帳 B", count_b == 0, f"{count_b}次 {count_b*price}元 正確")
-        # 5. 名單
-        check("名單", not is_event_active(group_id), "無活動 正確")
-        # 6. 全部帳單
-        check("全部帳單", count_a == 0 and count_b == 0, "無欠款 正確")
-
-        # ═══════════════════════════════════════════════════
-        # Phase 1：活動進行中
-        # ═══════════════════════════════════════════════════
-        results.append("\n【Phase 1 - 活動進行中】")
-
-        # 7. 開團 A
-        coach_open_event(TEST_A, group_id, NAME_A)
-        total = get_total_count(group_id)
-        a_signups = get_signup_count_for_user(TEST_A, group_id)
-        a_count = get_count(TEST_A, group_id)
-        check("開團 A", total == 1 and a_signups == 1 and a_count == 1,
-              f"total={total}, A.signups={a_signups}, A.count={a_count}")
-
-        # 8. 查帳 A
-        a_count = get_count(TEST_A, group_id)
-        check("查帳 A", a_count == 1, f"{a_count}次 {a_count*price}元 正確")
-        # 9. 查帳 B
-        b_count = get_count(TEST_B, group_id)
-        check("查帳 B", b_count == 0, f"{b_count}次 {b_count*price}元 正確")
-        # 10. 名單
-        total = get_total_count(group_id)
-        b_signed = is_signed_up(TEST_B, group_id)
-        check("名單", total == 1 and not b_signed, f"1人(A) total={total} 正確")
-        # 11. 全部帳單
-        check("全部帳單", get_count(TEST_A, group_id) == 1, "A欠1次 正確")
-
-        # 12. B +1
-        atomic_signup(TEST_B, group_id, NAME_B)
-        add_count(TEST_B, group_id, 1, NAME_B)
-        add_total_count(group_id, 1)
-        total = get_total_count(group_id)
-        b_signups = get_signup_count_for_user(TEST_B, group_id)
-        check("B +1", total == 2 and b_signups == 1,
-              f"total={total}, B.signups={b_signups}")
-
-        # 13. 查帳 A
-        a_count = get_count(TEST_A, group_id)
-        check("查帳 A", a_count == 1, f"{a_count}次 正確")
-        # 14. 查帳 B
-        b_count = get_count(TEST_B, group_id)
-        check("查帳 B", b_count == 1, f"{b_count}次 {b_count*price}元 正確")
-        # 15. 名單
-        total = get_total_count(group_id)
-        check("名單", total == 2 and is_signed_up(TEST_B, group_id), f"2人(A,B) total={total} 正確")
-        # 16. 全部帳單
-        check("全部帳單", get_count(TEST_A, group_id) == 1 and get_count(TEST_B, group_id) == 1,
-              "A欠1次 B欠1次 正確")
-
-        # 17. B +2
-        add_count(TEST_B, group_id, 2, NAME_B)
-        add_total_count(group_id, 2)
-        total = get_total_count(group_id)
-        b_signups = get_signup_count_for_user(TEST_B, group_id)
-        check("B +2", total == 4 and b_signups == 3,
-              f"total={total}, B.signups={b_signups}")
-
-        # 18. 查帳 B
-        b_count = get_count(TEST_B, group_id)
-        check("查帳 B", b_count == 3, f"{b_count}次 {b_count*price}元 正確")
-        # 19. 名單
-        total = get_total_count(group_id)
-        check("名單", total == 4, f"total={total}人 正確")
-        # 20. 全部帳單
-        check("全部帳單", get_count(TEST_A, group_id) == 1 and get_count(TEST_B, group_id) == 3,
-              "A欠1次 B欠3次 正確")
-
-        # 21. B -1
-        do_minus(TEST_B, group_id, 1)
-        total = get_total_count(group_id)
-        b_signups = get_signup_count_for_user(TEST_B, group_id)
-        check("B -1", total == 3 and b_signups == 2,
-              f"total={total}, B.signups={b_signups}")
-
-        # 22. 查帳 B
-        b_count = get_count(TEST_B, group_id)
-        check("查帳 B", b_count == 2, f"{b_count}次 {b_count*price}元 正確")
-        # 23. 名單
-        total = get_total_count(group_id)
-        check("名單", total == 3, f"total={total}人 正確")
-        # 24. 全部帳單
-        check("全部帳單", get_count(TEST_A, group_id) == 1 and get_count(TEST_B, group_id) == 2,
-              "A欠1次 B欠2次 正確")
-
-        # 25. B -2（到0）
-        do_minus(TEST_B, group_id, 2)
-        total = get_total_count(group_id)
-        b_removed = not is_signed_up(TEST_B, group_id)
-        check("B -2(到0)", total == 1 and b_removed,
-              f"total={total}, B從名單移除={b_removed}")
-
-        # 26. 查帳 B
-        b_count = get_count(TEST_B, group_id)
-        check("查帳 B", b_count == 0, f"{b_count}次 {b_count*price}元 正確")
-        # 27. 名單
-        total = get_total_count(group_id)
-        check("名單", total == 1 and not is_signed_up(TEST_B, group_id),
-              f"1人(A) total={total} 正確")
-        # 28. 全部帳單
-        check("全部帳單", get_count(TEST_A, group_id) == 1 and get_count(TEST_B, group_id) == 0,
-              "A欠1次 B無欠款 正確")
-
-        # ═══════════════════════════════════════════════════
-        # Phase 2：結束後重開第二輪
-        # ═══════════════════════════════════════════════════
-        results.append("\n【Phase 2 - 結束後重開第二輪】")
-
-        # 29. 結束活動
-        end_event_test()
-        check("結束活動", not is_event_active(group_id), "is_active=False 正確")
-        # 30. +1 被拒
-        check("+1 拒絕", not is_event_active(group_id), "活動尚未開始")
-        # 31. -1 被拒
-        check("-1 拒絕", not is_event_active(group_id), "活動尚未開始")
-        # 32. 查帳 A
-        a_count = get_count(TEST_A, group_id)
-        check("查帳 A", a_count == 1, f"保留{a_count}次 正確")
-        # 33. 查帳 B
-        b_count = get_count(TEST_B, group_id)
-        check("查帳 B", b_count == 0, f"保留{b_count}次 正確")
-        # 34. 名單
-        check("名單", not is_event_active(group_id), "無活動 正確")
-        # 35. 全部帳單
-        check("全部帳單", get_count(TEST_A, group_id) == 1 and get_count(TEST_B, group_id) == 0,
-              "A仍欠1次 B無欠款 正確")
-
-        # 36. 重新開團 A
-        coach_open_event(TEST_A, group_id, NAME_A)
-        total = get_total_count(group_id)
-        a_signups = get_signup_count_for_user(TEST_A, group_id)
-        a_count = get_count(TEST_A, group_id)
-        check("重新開團 A", total == 1 and a_signups == 1 and a_count == 2,
-              f"total={total}, A.signups={a_signups}, A.count={a_count}(累積)")
-
-        # 37. 查帳 A
-        a_count = get_count(TEST_A, group_id)
-        check("查帳 A", a_count == 2, f"{a_count}次(累積) {a_count*price}元 正確")
-        # 38. 查帳 B
-        b_count = get_count(TEST_B, group_id)
-        check("查帳 B", b_count == 0, f"{b_count}次 正確")
-        # 39. 名單
-        total = get_total_count(group_id)
-        check("名單", total == 1 and not is_signed_up(TEST_B, group_id), f"1人(A) 正確")
-        # 40. 全部帳單
-        check("全部帳單", get_count(TEST_A, group_id) == 2 and get_count(TEST_B, group_id) == 0,
-              "A欠2次 B無欠款 正確")
-
-        # 41. B 重新報名 +1
-        atomic_signup(TEST_B, group_id, NAME_B)
-        add_count(TEST_B, group_id, 1, NAME_B)
-        add_total_count(group_id, 1)
-        total = get_total_count(group_id)
-        b_signups = get_signup_count_for_user(TEST_B, group_id)
-        check("B重新報名 +1", total == 2 and b_signups == 1,
-              f"total={total}, B.signups={b_signups}")
-
-        # 42. 查帳 A
-        a_count = get_count(TEST_A, group_id)
-        check("查帳 A", a_count == 2, f"{a_count}次 正確")
-        # 43. 查帳 B
-        b_count = get_count(TEST_B, group_id)
-        check("查帳 B", b_count == 1, f"{b_count}次(新增) {b_count*price}元 正確")
-        # 44. 名單
-        total = get_total_count(group_id)
-        check("名單", total == 2 and is_signed_up(TEST_B, group_id),
-              f"2人(A,B) total={total} 正確")
-# 45. 全部帳單
-        check("全部帳單", get_count(TEST_A, group_id) == 2 and get_count(TEST_B, group_id) == 1,
-              "A欠2次 B欠1次 正確")
-
-        # ═══════════════════════════════════════════════════
-        # Phase 3：開團設定功能（合併自開團功能測試）
-        # ═══════════════════════════════════════════════════
-        results.append("\n【Phase 3 - 開團設定】")
-
-        # 初始化開團設定測試必要函數
-        def set_auto_open_config_test():
-            set_auto_open_config(group_id, 'auto_open_days', '3')
-            set_auto_open_config(group_id, 'auto_open_time', '20:00')
-            set_auto_open_config(group_id, 'zero_play_open_days', '4')
-            set_auto_open_config(group_id, 'zero_play_open_time', '11:30')
-            set_auto_open_config(group_id, 'auto_schedule_days', '4')
-            set_auto_open_config(group_id, 'auto_schedule_time', '23:00')
-
-        def clear_auto_open_config():
-            set_auto_open_config(group_id, 'auto_open_days', '')
-            set_auto_open_config(group_id, 'auto_open_time', '')
-            set_auto_open_config(group_id, 'zero_play_open_days', '')
-            set_auto_open_config(group_id, 'zero_play_open_time', '')
-            set_auto_open_config(group_id, 'auto_schedule_days', '')
-            set_auto_open_config(group_id, 'auto_schedule_time', '')
-
-        def reset_config_test():
-            cur = get_cursor()
-            if cur:
-                cur.execute("DELETE FROM config WHERE group_id='default' AND key='signup_limit'")
-                cur.execute("INSERT INTO config (group_id, key, value) VALUES ('default', 'signup_limit', '10') ON CONFLICT DO NOTHING")
-                cur.execute("DELETE FROM config WHERE group_id='default' AND key='event_duration'")
-                cur.execute("INSERT INTO config (group_id, key, value) VALUES ('default', 'event_duration', '30') ON CONFLICT DO NOTHING")
-
-        # Phase 3A - 自動開團設定
-        clear_group_data(group_id)
-        reset_config_test()
-        set_auto_open_config_test()
-        auto_days = get_auto_open_config(group_id, 'auto_open_days')
-        auto_time = get_auto_open_config(group_id, 'auto_open_time')
-        zero_days = get_zero_play_open_config(group_id, 'zero_play_open_days')
-        zero_time = get_zero_play_open_config(group_id, 'zero_play_open_time')
-        check("設定自動開團日", auto_days == '3', f"{auto_days}=3 正確")
-        check("設定自動開團時間", auto_time == '20:00', f"{auto_time}=20:00 正確")
-        check("設定零打日", zero_days == '4', f"{zero_days}=4 正確")
-        check("設定零打時間", zero_time == '11:30', f"{zero_time}=11:30 正確")
-
-        # Phase 3B - 自動開團流程
-        clear_group_data(group_id)
-        reset_config_test()
-        set_auto_open_config_test()
-        set_auto_trigger_date(group_id, 'auto_open_triggered_date')
-        coach_open_event(ADMIN_ID, group_id, "系統", auto_opened=True)
-        is_auto = is_event_auto_opened(group_id)
-        check("自動開團", is_auto, f"auto_opened={is_auto} 正確")
-
-        add_yearly_member(TEST_A, group_id, NAME_A)
-        is_yearly_a = is_yearly_member(TEST_A, group_id)
-        check("年繳會員設定", is_yearly_a, f"is_yearly={is_yearly_a} 正確")
-
-        atomic_signup(TEST_A, group_id, NAME_A)
-        add_count(TEST_A, group_id, 1, NAME_A)
-        should_allow_yearly = should_allow_signup(TEST_A, group_id)
-        check("年繳會員應可報名", should_allow_yearly == True, f"{should_allow_yearly} 正確")
-
-        should_allow_non_yearly = should_allow_signup(TEST_B, group_id)
-        check("非年繳會員應被拒", should_allow_non_yearly == False, f"{should_allow_non_yearly} 正確")
-
-        set_zero_play_open_triggered(group_id, True)
-        zero_triggered = get_zero_play_open_triggered(group_id)
-        check("零打觸發", zero_triggered, f"zero_triggered={zero_triggered} 正確")
-
-        should_allow_after_zero = should_allow_signup(TEST_B, group_id)
-        check("零打後應開放", should_allow_after_zero == True, f"{should_allow_after_zero} 正確")
-
-        # Phase 3C - 報名人數上限
-        clear_group_data(group_id)
-        reset_config_test()
-        new_limit = 3
-        cur = get_cursor()
-        if cur:
-            cur.execute("DELETE FROM config WHERE group_id=%s AND key='signup_limit'", (group_id,))
-            cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'signup_limit', %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, str(new_limit), str(new_limit)))
-        limit = get_signup_limit(group_id)
-        check("設定報名上限", limit == new_limit, f"limit={limit} 正確")
-
-        coach_open_event(TEST_A, group_id, NAME_A)
-        add_yearly_member(TEST_B, group_id, NAME_B)
-        atomic_signup(TEST_B, group_id, NAME_B)
-        add_count(TEST_B, group_id, 1, NAME_B)
-        total = get_total_count(group_id)
-        check("2人報名", total == 2, f"total={total} 正確")
-
-        atomic_signup(TEST_C, group_id, NAME_C)
-        add_count(TEST_C, group_id, 1, NAME_C)
-        total = get_total_count(group_id)
-        check("3人達上限", total == 3, f"total={total} 正確")
-
-        # Phase 3D - 活動過期
-        clear_group_data(group_id)
-        reset_config_test()
-        coach_open_event(TEST_A, group_id, NAME_A)
-        cur = get_cursor()
-        if cur:
-            cur.execute("UPDATE events SET expires_at = 0 WHERE group_id=%s", (group_id,))
-        is_active = is_event_active(group_id)
-        check("活動過期", not is_active, f"is_active={is_active} 正確")
-
-        # Phase 3E - 單價設定
-        clear_group_data(group_id)
-        reset_config_test()
-        test_price = 70
-        cur = get_cursor()
-        if cur:
-            cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'price', %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, str(test_price), str(test_price)))
-        price_after_set = get_price(group_id)
-        check("設定單價", price_after_set == test_price, f"price={price_after_set} 正確")
-
-        price_keep = get_price(group_id)
-        check("不設保持", price_keep == test_price, f"price={price_keep} 正確")
-
-        clear_group_data(group_id)
-        reset_config_test()
-        price_default = get_price(group_id)
-        check("新群組預設", price_default == 60, f"price={price_default} 正確")
-
-    finally:
-        # ── 清除測試資料 ──────────────────────────────────
-        clear_group_data(group_id)
-        clear_auto_open_config()
-        reset_config_test()
-
-    # ── 組合報告 ──────────────────────────────────────────
-    total_tests = passed + failed
-    summary = f"✅ 全部通過 {passed}/{total_tests}" if failed == 0 else f"⚠️ 通過 {passed}/{total_tests}，失敗 {failed} 項"
-
-    msg = "🧪 測試報告\n"
-    msg += "\n".join(results)
-    msg += f"\n\n{summary}"
-    msg += "\n🧹 測試資料已清除"
-
-    line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
-    TEST_A = "TEST_USER_A"
-    TEST_B = "TEST_USER_B"
-    TEST_C = "TEST_USER_C"
-    NAME_A = "測試A"
-    NAME_B = "測試B"
-    NAME_C = "測試C"
-
-    results = []
-    passed = 0
-    failed = 0
-
-    def check(name, condition, detail=""):
-        nonlocal passed, failed
-        if condition:
-            results.append(f"✅ {name}" + (f"：{detail}" if detail else ""))
-            passed += 1
-        else:
-            results.append(f"❌ {name}" + (f"：{detail}" if detail else ""))
-            failed += 1
-
-    def clear_all():
-        cur = get_cursor()
-        if cur:
-            cur.execute("DELETE FROM signups WHERE group_id=%s", (group_id,))
-            cur.execute("DELETE FROM events WHERE group_id=%s", (group_id,))
-            cur.execute("DELETE FROM yearly_members WHERE group_id=%s", (group_id,))
-            cur.execute("DELETE FROM users WHERE group_id=%s", (group_id,))
-            cur.execute("DELETE FROM config WHERE group_id=%s AND key='zero_play_open_triggered'", (group_id,))
-
-    def set_auto_open_config_test():
-        set_auto_open_config(group_id, 'auto_open_days', '3')
-        set_auto_open_config(group_id, 'auto_open_time', '20:00')
-        set_auto_open_config(group_id, 'zero_play_open_days', '4')
-        set_auto_open_config(group_id, 'zero_play_open_time', '11:30')
-        set_auto_open_config(group_id, 'auto_schedule_days', '4')
-        set_auto_open_config(group_id, 'auto_schedule_time', '23:00')
-
-    def clear_auto_open_config():
-        set_auto_open_config(group_id, 'auto_open_days', '')
-        set_auto_open_config(group_id, 'auto_open_time', '')
-        set_auto_open_config(group_id, 'zero_play_open_days', '')
-        set_auto_open_config(group_id, 'zero_play_open_time', '')
-        set_auto_open_config(group_id, 'auto_schedule_days', '')
-        set_auto_open_config(group_id, 'auto_schedule_time', '')
-
-    def reset_config():
-        cur = get_cursor()
-        if cur:
-            cur.execute("DELETE FROM config WHERE group_id='default' AND key='signup_limit'")
-            cur.execute("INSERT INTO config (group_id, key, value) VALUES ('default', 'signup_limit', '10') ON CONFLICT DO NOTHING")
-            cur.execute("DELETE FROM config WHERE group_id='default' AND key='event_duration'")
-            cur.execute("INSERT INTO config (group_id, key, value) VALUES ('default', 'event_duration', '30') ON CONFLICT DO NOTHING")
-
-    try:
-        clear_all()
-        reset_config()
-
-        results.append("\n【Phase A - 自動開團設定】")
-        set_auto_open_config_test()
-        auto_days = get_auto_open_config(group_id, 'auto_open_days')
-        auto_time = get_auto_open_config(group_id, 'auto_open_time')
-        zero_days = get_zero_play_open_config(group_id, 'zero_play_open_days')
-        zero_time = get_zero_play_open_config(group_id, 'zero_play_open_time')
-        check("設定自動開團日", auto_days == '3', f"{auto_days}=3 正確")
-        check("設定自動開團時間", auto_time == '20:00', f"{auto_time}=20:00 正確")
-        check("設定零打日", zero_days == '4', f"{zero_days}=4 正確")
-        check("設定零打時間", zero_time == '11:30', f"{zero_time}=11:30 正確")
-
-        clear_auto_open_config()
-        reset_config()
-
-        results.append("\n【Phase B - 自動開團流程】")
-        clear_all()
-        reset_config()
-        set_auto_open_config_test()
-        set_auto_trigger_date(group_id, 'auto_open_triggered_date')
-        coach_open_event(ADMIN_ID, group_id, "系統", auto_opened=True)
-        is_auto = is_event_auto_opened(group_id)
-        check("自動開團", is_auto, f"auto_opened={is_auto} 正確")
-
-        add_yearly_member(TEST_A, group_id, NAME_A)
-        is_yearly_a = is_yearly_member(TEST_A, group_id)
-        check("年繳會員設定", is_yearly_a, f"is_yearly={is_yearly_a} 正確")
-
-        atomic_signup(TEST_A, group_id, NAME_A)
-        add_count(TEST_A, group_id, 1, NAME_A)
-        should_allow_yearly = should_allow_signup(TEST_A, group_id)
-        check("年繳會員應可報名", should_allow_yearly == True, f"{should_allow_yearly} 正確")
-
-        count_a = get_count(TEST_A, group_id)
-        total = get_total_count(group_id)
-        check("年繳會員+1", count_a == 1 and total == 2, f"count_a={count_a}, total={total} 正確")
-
-        should_allow_non_yearly = should_allow_signup(TEST_B, group_id)
-        check("非年繳會員應被拒", should_allow_non_yearly == False, f"{should_allow_non_yearly} 正確")
-
-        b_before = None
-        cur = get_cursor()
-        if cur:
-            cur.execute("SELECT user_id FROM signups WHERE user_id=%s AND group_id=%s", (TEST_B, group_id))
-            b_before = cur.fetchone()
-        check("非年繳+1被拒", b_before is None, f"B未報名={b_before is None} 正確")
-
-        set_zero_play_open_triggered(group_id, True)
-        zero_triggered = get_zero_play_open_triggered(group_id)
-        check("零打觸發", zero_triggered, f"zero_triggered={zero_triggered} 正確")
-
-        should_allow_after_zero = should_allow_signup(TEST_B, group_id)
-        check("零打後應開放", should_allow_after_zero == True, f"{should_allow_after_zero} 正確")
-
-        atomic_signup(TEST_B, group_id, NAME_B)
-        add_count(TEST_B, group_id, 1, NAME_B)
-        count_b = get_count(TEST_B, group_id)
-        total = get_total_count(group_id)
-        check("非年繳零打後+1", count_b == 1 and total == 3, f"count_b={count_b}, total={total} 正確")
-
-        should_allow_yearly_after_zero = should_allow_signup(TEST_A, group_id)
-        check("年繳零打後仍可報名", should_allow_yearly_after_zero == True, f"{should_allow_yearly_after_zero} 正確")
-
-        results.append("\n【Phase C - 報名人數上限】")
-        clear_all()
-        reset_config()
-        new_limit = 3
-        cur = get_cursor()
-        if cur:
-            cur.execute("DELETE FROM config WHERE group_id=%s AND key='signup_limit'", (group_id,))
-            cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'signup_limit', %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, str(new_limit), str(new_limit)))
-        limit = get_signup_limit(group_id)
-        check("設定報名上限", limit == new_limit, f"limit={limit} 正確")
-
-        coach_open_event(TEST_A, group_id, NAME_A)
-        add_yearly_member(TEST_B, group_id, NAME_B)
-        atomic_signup(TEST_B, group_id, NAME_B)
-        add_count(TEST_B, group_id, 1, NAME_B)
-        total = get_total_count(group_id)
-        check("2人報名", total == 2, f"total={total} 正確")
-
-        atomic_signup(TEST_C, group_id, NAME_C)
-        add_count(TEST_C, group_id, 1, NAME_C)
-        total = get_total_count(group_id)
-        check("3人達上限", total == 3, f"total={total} 正確")
-
-        add_yearly_member(TEST_C, group_id, NAME_C)
-        signed_up_when_full = atomic_signup(TEST_C, group_id, NAME_C)
-        check("年繳會員達上限後報名", signed_up_when_full == False, f"被拒絕={not signed_up_when_full} 正確")
-
-        c_in_signups = None
-        cur = get_cursor()
-        if cur:
-            cur.execute("SELECT user_id FROM signups WHERE user_id=%s AND group_id=%s", (TEST_C, group_id))
-            c_in_signups = cur.fetchone()
-        check("年繳會員已在名單", c_in_signups is not None, f"C已在名單={c_in_signups is not None} 正確")
-
-        results.append("\n【Phase D - 活動過期】")
-        clear_all()
-        reset_config()
-        coach_open_event(TEST_A, group_id, NAME_A)
-        cur = get_cursor()
-        if cur:
-            cur.execute("UPDATE events SET expires_at = 0 WHERE group_id=%s", (group_id,))
-        is_active = is_event_active(group_id)
-        check("活動過期", not is_active, f"is_active={is_active} 正確")
-
-        b_can_signup = False
-        cur = get_cursor()
-        if cur:
-            cur.execute("SELECT user_id FROM signups WHERE user_id=%s AND group_id=%s", (TEST_B, group_id))
-            b_can_signup = cur.fetchone() is not None
-        check("過期後+1失敗", not b_can_signup, f"B無法報名={not b_can_signup} 正確")
-
-        results.append("\n【Phase E - 多人報名】")
-        clear_all()
-        reset_config()
-        coach_open_event(TEST_A, group_id, NAME_A)
-        atomic_signup(TEST_B, group_id, NAME_B)
-        atomic_signup(TEST_C, group_id, NAME_C)
-        add_count(TEST_A, group_id, 2, NAME_A)
-        add_count(TEST_B, group_id, 3, NAME_B)
-        add_count(TEST_C, group_id, 1, NAME_C)
-        count_a = get_count(TEST_A, group_id)
-        count_b = get_count(TEST_B, group_id)
-        count_c = get_count(TEST_C, group_id)
-        total = get_total_count(group_id)
-        check("多人報名統計", count_a == 3 and count_b == 3 and count_c == 1 and total == 7,
-              f"A={count_a}, B={count_b}, C={count_c}, total={total} 正確")
-
-        results.append("\n【Phase F - 活動結束】")
-        clear_all()
-        reset_config()
-        coach_open_event(TEST_A, group_id, NAME_A)
-        add_count(TEST_A, group_id, 1, NAME_A)
-        count_before = get_count(TEST_A, group_id)
-        is_active_before = is_event_active(group_id)
-        check("結束前有活動", is_active_before and count_before == 2, f"active={is_active_before}, count={count_before}")
-
-        cur = get_cursor()
-        if cur:
-            cur.execute("DELETE FROM signups WHERE group_id=%s", (group_id,))
-            cur.execute("DELETE FROM events WHERE group_id=%s", (group_id,))
-        is_active_after = is_event_active(group_id)
-        count_after = get_count(TEST_A, group_id)
-        check("活動結束", not is_active_after, f"active={is_active_after} 正確")
-        check("帳單保留", count_after == 2, f"count={count_after} 正確")
-
-        coach_open_event(TEST_A, group_id, NAME_A)
-        count_accumulated = get_count(TEST_A, group_id)
-        check("重新開團累加", count_accumulated == 3, f"count={count_accumulated} 正確")
-
-        results.append("\n【Phase G - 每週循環持續性】")
-        clear_all()
-        reset_config()
-
-        # G1: 空設定不觸發
-        set_auto_open_config(group_id, 'auto_open_days', '')
-        set_auto_open_config(group_id, 'auto_open_time', '')
-        should_trigger_empty = should_auto_open(group_id)
-        check("空設定不觸發", should_trigger_empty == False, f"{should_trigger_empty} 正確")
-
-        # G2: 跨週觸發 date 重置
-        clear_all()
-        reset_config()
-        set_auto_open_config_test()
-        
-        # 模擬昨天已觸發
-        cur = get_cursor()
-        if cur:
-            taiwan_tz = timezone(timedelta(hours=8))
-            yesterday = (datetime.now(taiwan_tz) - timedelta(days=1)).strftime("%Y-%m-%d")
-            cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, %s, %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, 'auto_open_triggered_date', yesterday, yesterday))
-            
-        last_trigger = get_auto_trigger_date(group_id, 'auto_open_triggered_date')
-        today_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
-        
-        # 只要 last_trigger 不是今天，程式就不會擋下觸發
-        check("舊日期不會被阻擋", last_trigger != today_str, f"last={last_trigger}, today={today_str}")
-
-        results.append("\n【Phase H - 單價設定】")
-        clear_all()
-        reset_config()
-
-        # H1: 設定新價格
-        test_price = 70
-        cur = get_cursor()
-        if cur:
-            cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'price', %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, str(test_price), str(test_price)))
-        price_after_set = get_price(group_id)
-        check("設定單價", price_after_set == test_price, f"price={price_after_set} 正確")
-
-        # H2: 不設定，保持原價格
-        price_keep = get_price(group_id)
-        check("不設保持", price_keep == test_price, f"price={price_keep} 正確")
-
-        # H3: 清除後，驗證新預設值 60
-        clear_all()
-        reset_config()
-        price_default = get_price(group_id)
-        check("新群組預設", price_default == 60, f"price={price_default} 正確")
-
-    finally:
-        clear_all()
-        clear_auto_open_config()
-        reset_config()
-
-    total_tests = passed + failed
-    summary = f"✅ 全部通過 {passed}/{total_tests}" if failed == 0 else f"⚠️ 通過 {passed}/{total_tests}，失敗 {failed} 項"
-
-    msg = "🧪 開團功能測試報告\n"
-    msg += "\n".join(results)
-    msg += f"\n\n{summary}"
-    msg += "\n🧹 測試資料已清除"
-
-    line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
-
-
 
 
 @handler.add(MessageEvent, message=TextMessage)
-def handle_message(event):
+def handle_message(event) -> None:
+    reply_token = event.reply_token
+    try:
+        ensure_schema()
+        _handle_message(event)
+    except DatabaseUnavailable as e:
+        log.error("DB unavailable while handling message: %s", e)
+        try:
+            reply(reply_token, "❌ 資料庫暫時無法連線，請稍後再試")
+        except Exception:
+            pass
+
+
+def _handle_message(event) -> None:
     user_id = event.source.user_id
-    original_text = event.message.text.strip()
-    text = original_text
     group_id = get_group_id(event)
-    price = get_price(group_id)
-    user_name = get_user_name(user_id, group_id)
     reply_token = event.reply_token
     source_type = event.source.type
+    in_group = source_type in ("group", "room")
 
-    # @人 +N / @人 -N: admin shortcut, check BEFORE mention stripping
-    if user_id == ADMIN_ID and source_type == 'group':
-        mention = getattr(event.message, 'mention', None)
-        if mention and hasattr(mention, 'mentionees'):
-            non_bot_mentionees = [m for m in mention.mentionees
-                                  if getattr(m, 'user_id', None) and m.user_id != get_bot_user_id()]
-            if non_bot_mentionees:
-                # Check if +/-N follows the mention
-                after_mention = original_text
-                for m in reversed(non_bot_mentionees):
-                    idx = getattr(m, 'index', None)
-                    length = getattr(m, 'length', None)
-                    if idx is not None and length is not None:
-                        after_mention = after_mention[:idx] + after_mention[idx + length:]
-                after_mention = after_mention.strip()
-                
-                # Extract target info
-                target_user_id = non_bot_mentionees[0].user_id
-                m_idx = getattr(non_bot_mentionees[0], 'index', None)
-                m_len = getattr(non_bot_mentionees[0], 'length', None)
-                if m_idx is not None and m_len is not None:
-                    mention_text = original_text[m_idx:m_idx + m_len].strip()
-                    mention_name = mention_text.lstrip('@').strip()
-                else:
-                    mention_name = None
-                target_name = get_user_name(target_user_id, group_id)
-                # Fetch target profile if needed (always group context here)
-                if should_fetch_profile(target_user_id, group_id):
-                    try:
-                        profile = line_bot_api.get_group_member_profile(group_id, target_user_id)
-                        target_name = profile.display_name
-                        add_user(target_user_id, group_id, target_name)
-                        update_user_name(target_user_id, group_id, target_name)
-                    except:
-                        if mention_name:
-                            target_name = mention_name
-                        add_user(target_user_id, group_id, target_name)
-                else:
-                    add_user(target_user_id, group_id, target_name)
-                
-                # @人 +N
-                if after_mention.startswith('+'):
-                    if after_mention == '+':
-                        n = 1
-                    else:
-                        try:
-                            n = int(after_mention.lstrip('+'))
-                        except:
-                            n = 0
-                    if n > 0:
-                        if not is_event_active(group_id):
-                            line_bot_api.reply_message(reply_token, TextSendMessage(text="活動尚未開始"))
-                            return
-                        limit = get_signup_limit(group_id)
-                        current_total = get_total_count(group_id)
-                        if current_total + n > limit:
-                            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"⚠️ 人數已滿（{current_total}/{limit}），無法報名"))
-                            return
-                        first_signup = not is_signed_up(target_user_id, group_id)
-                        if first_signup:
-                            signed_up = atomic_signup(target_user_id, group_id, target_name)
-                            if not signed_up:
-                                current = get_signup_count(group_id)
-                                line_bot_api.reply_message(reply_token, TextSendMessage(text=f"⚠️ 報名人數已滿（{current}/{limit}）"))
-                                return
-                        add_count(target_user_id, group_id, n, target_name)
-                        add_total_count(group_id, n)
-                        new_count = get_total_count(group_id)
-                        if first_signup:
-                            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"報名成功（@{target_name}），累計人數 {new_count} 人"))
-                        else:
-                            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 累計人數 {new_count} 人"))
-                        return
-                
-                # @人 -N
-                if after_mention.startswith('-'):
-                    if after_mention == '-':
-                        n = 1
-                    else:
-                        try:
-                            n = int(after_mention.lstrip('-'))
-                        except:
-                            n = 0
-                    if n > 0:
-                        if not is_event_active(group_id):
-                            line_bot_api.reply_message(reply_token, TextSendMessage(text="⚠️ 活動尚未開始或已結束"))
-                            return
-                        if not is_signed_up(target_user_id, group_id):
-                            name_display = f"@{target_name}" if target_name else target_user_id[-4:]
-                            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"{name_display} 尚未報到"))
-                            return
-                        current_count = get_signup_count_for_user(target_user_id, group_id)
-                        if n > current_count:
-                            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"⚠️ 次數不足，@{target_name} 目前最多可扣 {current_count} 次"))
-                            return
-                        cur = get_cursor()
-                        if cur:
-                            cur.execute("UPDATE users SET count = GREATEST(count - %s, 0) WHERE user_id=%s AND group_id=%s", (n, target_user_id, group_id))
-                            cur.execute("UPDATE events SET total_count = GREATEST(total_count - %s, 0) WHERE group_id=%s", (n, group_id))
-                            if current_count - n == 0:
-                                cur.execute("DELETE FROM signups WHERE user_id=%s AND group_id=%s", (target_user_id, group_id))
-                            else:
-                                cur.execute("UPDATE signups SET count = GREATEST(count - %s, 0) WHERE user_id=%s AND group_id=%s", (n, target_user_id, group_id))
-                        new_count = get_total_count(group_id)
-                        if new_count < 0:
-                            new_count = 0
-                        if current_count - n == 0:
-                            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"本次不報名（@{target_name}），累計人數 {new_count} 人"))
-                        else:
-                            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 累計人數 {new_count} 人"))
-                        return
+    is_admin = is_group_admin(user_id, group_id)
+    is_super = is_super_admin(user_id)
 
-    # Normal mention stripping for other cases
-    mention = getattr(event.message, 'mention', None)
-    if mention and hasattr(mention, 'mentionees'):
-        mentionees = list(mention.mentionees)
-        mentionees.sort(key=lambda m: getattr(m, 'index', 0) if getattr(m, 'index', 0) is not None else 0, reverse=True)
-        for m in mentionees:
-            uid = getattr(m, 'user_id', None)
-            if uid:
-                text = re.sub(r'@' + re.escape(uid), '', text)
-            m_len = getattr(m, 'length', None)
-            m_idx = getattr(m, 'index', None)
-            if m_idx is not None and m_len is not None:
-                text = text[:m_idx] + text[m_idx + m_len:]
-    text = re.sub(r'@[^\s@]+', '', text).strip()
-    while '  ' in text:
-        text = text.replace('  ', ' ')
-
-    if should_fetch_profile(user_id, group_id):
-        try:
-            # Use group member API for group chats (works even if user is not bot's friend)
-            if source_type == 'group':
-                profile = line_bot_api.get_group_member_profile(group_id, user_id)
-            else:
-                profile = line_bot_api.get_profile(user_id)
-            user_name = profile.display_name
-            add_user(user_id, group_id, user_name)
-            update_user_name(user_id, group_id, user_name)
-        except:
-            add_user(user_id, group_id, user_name)
-    else:
-        add_user(user_id, group_id, user_name)
-
-    if text in ["幫助", "help"]:
-        is_admin = (user_id == ADMIN_ID)
-        msg = "📋 記帳機器人指令：\n\n"
-        msg += "【指令】\n"
-        msg += "今天打球+1 / 明天打球+1：開團\n"
-        msg += "+ / +N：報名（最多 10 次）\n"
-        msg += "- / -N：扣次數\n"
-        msg += "查帳：查看自己的帳目\n"
-        msg += "群組帳單：查看當前群組所有欠款\n"
-        msg += "名單：查看本次報名名單\n"
-        if is_admin:
-            msg += "\n【管理員指令】\n"
-            msg += "設定單價 [數字]\n"
-            msg += "設定報名人數上限 [數字]\n"
-            msg += "設定活動時間 [小時]\n"
-            msg += "@人 +N / -N：替他人記錄（教練）\n"
-            msg += "已繳 @人：清除用戶帳目（繳費確認，可一次 @多人）\n"
-            msg += "年繳加入 / 年繳移除 @人：管理年繳會員（可一次 @多人）\n"
-            msg += "年繳名單：查看年繳會員\n"
-            msg += "年繳全部移除：移除所有年繳會員\n"
-            msg += "重置全部：清除所有紀錄資料\n"
-            msg += "活動結束：提早結束活動\n"
-            msg += "全部帳單：查看所有群組的欠款\n"
-            msg += "退出群組：清除資料並退出\n"
-            msg += "狀態：查看系統狀態\n"
-            msg += "測試：執行自動化測試\n"
-            msg += "開團功能測試：執行開團功能測試\n"
-            msg += "\n【開團設定】\n"
-            msg += "開團設定查看：查看目前設定\n"
-            msg += "開團設定 [開團日] [開團時間] [零打日] [零打時間] [排程日] [排程時間] [人數上限] [單價]\n"
-            msg += "  例：開團設定 3 20:00 4 20:05 5 18:00 10 60\n"
-            msg += "  開團日=3(週三) 開團時間=20:00\n"
-            msg += "  零打日=4(週四) 零打時間=20:05\n"
-            msg += "  排程日=5(週五) 排程時間=18:00\n"
-            msg += "  人數上限：10人 可選\n"
-            msg += "  單價：60元（新群組預設）可選\n"
-            msg += "開團設定關閉：關閉所有設定"
-        line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
+    # 管理員 @人 +N / -N（要在移除 @ 之前判斷）
+    if is_admin and in_group and handle_admin_mention_delta(event, user_id, group_id, reply_token):
         return
 
-    if text == "狀態" and user_id == ADMIN_ID:
-        try:
-            cur = get_cursor()
-            user_count = get_group_stats(group_id)
-            
-            msg = "📊 系統狀態：\n\n"
-            db_size_mb = 0
-            
-            if cur:
-                try:
-                    cur.execute("SELECT pg_database_size(current_database())")
-                    db_size_bytes = cur.fetchone()[0]
-                    db_size_mb = db_size_bytes / (1024 * 1024)
-                    msg += f"💾 資料庫使用：{db_size_mb:.1f} MB\n\n"
-                except:
-                    msg += f"💾 資料庫使用：查詢失敗\n\n"
-            else:
-                msg += f"💾 資料庫使用：無法連線\n\n"
-            
-            event_active = is_event_active(group_id)
-            remaining = get_event_remaining_hours(group_id)
-            
-            msg += f"👥 目前群組：\n"
-            msg += f"   活動：{'已開啟（剩餘 ' + str(remaining) + ' 小時）' if event_active else '未開啟'}\n"
-            msg += f"   報名人數：{get_signup_count(group_id)} / {get_signup_limit(group_id)} 人\n"
-            msg += f"   登記用戶：{user_count} 人\n"
-            msg += f"   目前單價：{price} 元"
-            
-            if db_size_mb > 900:
-                msg += "\n\n⚠️ 警告：資料庫使用量接近上限！"
-        except Exception as e:
-            msg = f"❌ 無法取得狀態：{e}"
-        line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
-        return
+    text = strip_mentions(event, event.message.text.strip())
+    user_name = refresh_user_name(user_id, group_id)
 
-    if text == "退出群組" and user_id == ADMIN_ID and source_type in ['group', 'room']:
-        try:
-            clear_group_data(group_id)
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="👋 已清除所有資料，即將退出群組..."))
-            time.sleep(1)
-            if source_type == 'group':
-                line_bot_api.leave_group(group_id)
-            else:
-                line_bot_api.leave_room(group_id)
-        except Exception as e:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"❌ 退出失敗：{e}"))
-        return
-
-    if text.startswith("設定單價") and user_id == ADMIN_ID:
-        try:
-            new_price = int(text.split()[-1])
-            set_price(group_id, new_price)
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 單價已設定為 {new_price} 元"))
-        except:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 格式錯誤，請輸入：設定單價 數字"))
-        return
-
-    if text.startswith("設定報名人數上限") and user_id == ADMIN_ID:
-        try:
-            new_limit = int(text.split()[-1])
-            cur = get_cursor()
-            if cur:
-                cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'signup_limit', %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, str(new_limit), str(new_limit)))
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 報名人數上限已設定為 {new_limit} 人"))
-        except:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 格式錯誤，請輸入：設定報名人數上限 數字"))
-        return
-
-    if text.startswith("設定活動時間") and user_id == ADMIN_ID:
-        try:
-            new_hours = int(text.split()[-1])
-            cur = get_cursor()
-            if cur:
-                cur.execute("INSERT INTO config (group_id, key, value) VALUES ('default', 'event_duration', %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (str(new_hours), str(new_hours)))
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 活動時間已設定為 {new_hours} 小時"))
-        except:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 格式錯誤，請輸入：設定活動時間 小時"))
-        return
-
-    if text == "重置全部" and user_id == ADMIN_ID:
-        clear_all_users(group_id)
-        clear_signups(group_id)
-        cur = get_cursor()
-        if cur:
-            try:
-                cur.execute("DELETE FROM events WHERE group_id=%s", (group_id,))
-                cur.execute("DELETE FROM config WHERE group_id=%s", (group_id,))
-            except:
-                pass
-        line_bot_api.reply_message(reply_token, TextSendMessage(text="✅ 已清除所有紀錄資料（含開團設定）"))
-        return
-
-    if text == "活動結束" and user_id == ADMIN_ID:
-        if not is_event_active(group_id):
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="目前沒有進行中的活動"))
-            return
-        cur = get_cursor()
-        if cur:
-            try:
-                cur.execute("DELETE FROM signups WHERE group_id=%s", (group_id,))
-                cur.execute("DELETE FROM events WHERE group_id=%s", (group_id,))
-            except:
-                pass
-        set_zero_play_open_triggered(group_id, False)
-        line_bot_api.reply_message(reply_token, TextSendMessage(text="✅ 活動已結束"))
-        return
-
-    if text.startswith("已繳") and user_id == ADMIN_ID:
-        mentioned, _ = get_mentioned_users(event, ADMIN_ID)
-        if mentioned:
-            results = []
-            for m_user_id, m_name in mentioned:
-                clear_user(m_user_id, group_id)
-                name_display = f"@{m_name}" if m_name else m_user_id[-4:]
-                results.append(name_display)
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 已清除 {', '.join(results)} 的帳目（目前 0 次）"))
-        else:
-            # Try single name
-            parts = text.replace("已繳", "").strip()
-            if parts.startswith("@"):
-                parts = parts[1:]
-            if parts:
-                target_user_id = get_user_by_name(parts, group_id)
-                if target_user_id:
-                    clear_user(target_user_id, group_id)
-                    name_display = f"@{parts}" if len(parts) > 4 else parts
-                    line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 已清除 {name_display} 的帳目（目前 0 次）"))
-                else:
-                    line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 找不到指定用戶"))
-            else:
-                line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 請使用「已繳 @人」格式（可一次 @多人）"))
-        return
-
-    if text == "群組帳單":
-        cur = get_cursor()
-        if not cur:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 資料庫連線失敗"))
-            return
-        cur.execute("""
-            SELECT u.user_id, u.name, u.count
-            FROM users u
-            WHERE u.group_id = %s AND u.count > 0
-            ORDER BY u.count DESC
-        """, (group_id,))
-        rows = cur.fetchall()
-
-        cur.execute("SELECT value FROM config WHERE group_id=%s AND key='price'", (group_id,))
-        price_row = cur.fetchone()
-        group_price = int(price_row[0]) if price_row else 50
-
-        msg = "📋 群組帳單：\n\n"
-        has_debt = False
-        for uid, name, count in rows:
-            if is_yearly_member(uid, group_id):
-                continue
-            display_name = name
-            if not display_name:
-                cur.execute("SELECT name FROM signups WHERE user_id=%s AND group_id=%s", (uid, group_id))
-                row = cur.fetchone()
-                if row and row[0]:
-                    display_name = row[0]
-            if not display_name or len(display_name) <= 4:
-                api_name = fetch_group_member_name(uid, group_id)
-                if api_name:
-                    display_name = api_name
-                    cur.execute("""
-                        INSERT INTO users (user_id, group_id, name, count, last_fetch)
-                        VALUES (%s, %s, %s, 0, 0)
-                        ON CONFLICT (user_id, group_id)
-                        DO UPDATE SET name = EXCLUDED.name
-                    """, (uid, group_id, display_name))
-                else:
-                    try:
-                        profile = line_bot_api.get_profile(uid)
-                        display_name = profile.display_name
-                        cur.execute("""
-                            INSERT INTO users (user_id, group_id, name, count, last_fetch)
-                            VALUES (%s, %s, %s, 0, 0)
-                            ON CONFLICT (user_id, group_id)
-                            DO UPDATE SET name = EXCLUDED.name
-                        """, (uid, group_id, display_name))
-                    except:
-                        pass
-            if not display_name:
-                display_name = uid[-4:]
-            if len(display_name) <= 4:
-                msg += f"  {display_name}: {count}次 / {count*group_price}元\n"
-            else:
-                msg += f"  @{display_name}: {count}次 / {count*group_price}元\n"
-            has_debt = True
-        if not has_debt:
-            msg = "✅ 目前無欠款"
-        line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
-        return
-
-    if text == "全部帳單" and user_id == ADMIN_ID:
-        cur = get_cursor()
-        if not cur:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 資料庫連線失敗"))
-            return
-        cur.execute("""
-            SELECT u.user_id, u.name, u.count, u.group_id
-            FROM users u
-            WHERE u.count > 0
-            ORDER BY u.group_id, u.count DESC
-        """)
-        rows = cur.fetchall()
-        
-        msg = "📋 全部帳單（跨所有群組）：\n\n"
-        has_debt = False
-        current_gid = None
-        for uid, name, count, gid in rows:
-            # Skip yearly members (they don't need to pay)
-            if is_yearly_member(uid, gid):
-                continue
-            if gid != current_gid:
-                current_gid = gid
-                if gid.startswith('private_'):
-                    group_label = '私聊'
-                else:
-                    group_label = gid
-                    try:
-                        summary = line_bot_api.get_group_summary(gid)
-                        group_label = summary.group_name
-                    except:
-                        try:
-                            summary = line_bot_api.get_room(room_id=gid)
-                            group_label = summary.room_name
-                        except:
-                            pass
-                msg += f"【{group_label}】\n"
-            display_name = name
-            if not display_name:
-                cur.execute("SELECT name FROM signups WHERE user_id=%s", (uid,))
-                row = cur.fetchone()
-                if row and row[0]:
-                    display_name = row[0]
-            if not display_name or len(display_name) <= 4:
-                # Try group member API first (works without being friends)
-                api_name = fetch_group_member_name(uid, gid)
-                if api_name:
-                    display_name = api_name
-                    cur.execute("""
-                        INSERT INTO users (user_id, group_id, name, count, last_fetch)
-                        VALUES (%s, %s, %s, 0, 0)
-                        ON CONFLICT (user_id, group_id)
-                        DO UPDATE SET name = EXCLUDED.name
-                    """, (uid, gid, display_name))
-                else:
-                    try:
-                        profile = line_bot_api.get_profile(uid)
-                        display_name = profile.display_name
-                        cur.execute("""
-                            INSERT INTO users (user_id, group_id, name, count, last_fetch)
-                            VALUES (%s, %s, %s, 0, 0)
-                            ON CONFLICT (user_id, group_id)
-                            DO UPDATE SET name = EXCLUDED.name
-                        """, (uid, gid, display_name))
-                    except:
-                        pass
-            if not display_name:
-                display_name = uid[-4:]
-            cur.execute("SELECT value FROM config WHERE group_id=%s AND key='price'", (gid,))
-            price_row = cur.fetchone()
-            group_price = int(price_row[0]) if price_row else 50
-            # For ID fragments (4 chars or less), don't add @ prefix
-            if len(display_name) <= 4:
-                msg += f"  {display_name}: {count}次 / {count*group_price}元\n"
-            else:
-                msg += f"  @{display_name}: {count}次 / {count*group_price}元\n"
-            has_debt = True
-        if not has_debt:
-            msg = "✅ 目前無欠款"
-        line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
-        return
-
-    # Yearly member commands (admin only)
-    if text.startswith("年繳加入") and user_id == ADMIN_ID:
-        mentioned, _ = get_mentioned_users(event, ADMIN_ID)
-        if mentioned:
-            results = []
-            for m_user_id, m_name in mentioned:
-                add_yearly_member(m_user_id, group_id, m_name or "")
-                name_display = f"@{m_name}" if m_name else m_user_id[-4:]
-                results.append(name_display)
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 已將 {', '.join(results)} 設為年繳會員"))
-        else:
-            parts = text.replace("年繳加入", "").strip()
-            if parts.startswith("@"):
-                parts = parts[1:]
-            if parts:
-                target_user_id = get_user_by_name(parts, group_id)
-                if target_user_id:
-                    add_yearly_member(target_user_id, group_id, parts)
-                    name_display = f"@{parts}" if len(parts) > 4 else parts
-                    line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 已將 {name_display} 設為年繳會員"))
-                else:
-                    line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 找不到指定用戶"))
-            else:
-                line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 請使用「年繳加入 @人」格式（可一次 @多人）"))
-        return
-
-    if text.startswith("年繳移除") and user_id == ADMIN_ID:
-        mentioned, _ = get_mentioned_users(event, ADMIN_ID)
-        if mentioned:
-            results = []
-            for m_user_id, m_name in mentioned:
-                remove_yearly_member(m_user_id, group_id)
-                name_display = f"@{m_name}" if m_name else m_user_id[-4:]
-                results.append(name_display)
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 已將 {', '.join(results)} 移出年繳會員"))
-        else:
-            parts = text.replace("年繳移除", "").strip()
-            if parts.startswith("@"):
-                parts = parts[1:]
-            if parts:
-                target_user_id = get_user_by_name(parts, group_id)
-                if target_user_id:
-                    remove_yearly_member(target_user_id, group_id)
-                    name_display = f"@{parts}" if len(parts) > 4 else parts
-                    line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 已將 {name_display} 移出年繳會員"))
-                else:
-                    line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 找不到指定用戶"))
-            else:
-                line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 請使用「年繳移除 @人」格式（可一次 @多人）"))
-        return
-
-    if text == "年繳名單" and user_id == ADMIN_ID:
-        rows = get_yearly_members(group_id)
-        if rows:
-            msg = "📋 年繳會員名單：\n"
-            for uid, name in rows:
-                display_name = name if name else uid[-4:]
-                if len(display_name) <= 4:
-                    msg += f"  {display_name}\n"
-                else:
-                    msg += f"  @{display_name}\n"
-        else:
-            msg = "📋 目前沒有年繳會員"
-        line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
-        return
-
-    if text == "年繳全部移除" and user_id == ADMIN_ID:
-        cur = get_cursor()
-        if not cur:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 資料庫連線失敗"))
-            return
-        cur.execute("SELECT COUNT(*) FROM yearly_members WHERE group_id=%s", (group_id,))
-        count = cur.fetchone()[0]
-        if count == 0:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="📋 目前沒有年繳會員"))
-            return
-        cur.execute("DELETE FROM yearly_members WHERE group_id=%s", (group_id,))
-        line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 已移除全部 {count} 位年繳會員"))
-        return
-
-    if text == "開團設定關閉" and user_id == ADMIN_ID:
-        set_auto_open_config(group_id, 'auto_open_days', '')
-        set_auto_open_config(group_id, 'auto_open_time', '')
-        set_zero_play_open_config(group_id, 'zero_play_open_days', '')
-        set_zero_play_open_config(group_id, 'zero_play_open_time', '')
-        set_zero_play_open_triggered(group_id, False)
-        set_schedule_config(group_id, 'schedule_days', '')
-        set_schedule_config(group_id, 'schedule_time', '')
-        line_bot_api.reply_message(reply_token, TextSendMessage(text="✅ 開團設定已關閉"))
-        return
-
-    if text == "開團設定查看" and user_id == ADMIN_ID:
-        auto_days = get_auto_open_config(group_id, 'auto_open_days')
-        auto_time = get_auto_open_config(group_id, 'auto_open_time')
-        zero_days = get_zero_play_open_config(group_id, 'zero_play_open_days')
-        zero_time = get_zero_play_open_config(group_id, 'zero_play_open_time')
-        schedule_days = get_schedule_config(group_id, 'schedule_days')
-        schedule_time = get_schedule_config(group_id, 'schedule_time')
-        
-        day_names = {1: "週一", 2: "週二", 3: "週三", 4: "週四", 5: "週五", 6: "週六", 7: "週日"}
-        
-        msg = "🏀 開團設定：\n"
-        
-        if auto_days and auto_time:
-            try:
-                days_list = [int(d.strip()) for d in auto_days.split(',') if d.strip().isdigit()]
-                auto_display = ", ".join([day_names.get(d, str(d)) for d in days_list])
-            except:
-                auto_display = auto_days
-            msg += f"  自動開團：{auto_display} {auto_time}\n"
-        else:
-            msg += "  自動開團：未設定\n"
-        
-        if zero_days and zero_time:
-            try:
-                days_list = [int(d.strip()) for d in zero_days.split(',') if d.strip().isdigit()]
-                zero_display = ", ".join([day_names.get(d, str(d)) for d in days_list])
-            except:
-                zero_display = zero_days
-            msg += f"  零打開放：{zero_display} {zero_time}\n"
-        else:
-            msg += "  零打開放：未設定\n"
-        
-        if schedule_days and schedule_time:
-            try:
-                days_list = [int(d.strip()) for d in schedule_days.split(',') if d.strip().isdigit()]
-                schedule_display = ", ".join([day_names.get(d, str(d)) for d in days_list])
-            except:
-                schedule_display = schedule_days
-            msg += f"  自動排程：{schedule_display} {schedule_time}\n"
-        else:
-            msg += "  自動排程：未設定\n"
-        
-        msg += "\n※ 自動開團後僅年繳會員可報名\n"
-        msg += "※ 零打開放後所有人都可報名\n"
-        msg += "※ 自動排程結束活動並發送名單"
-        
-        line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
-        return
-
-    if text.startswith("開團設定") and user_id == ADMIN_ID:
-        parts = text.replace("開團設定", "").strip()
-        if not parts:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 格式錯誤，請輸入：開團設定 3 20:00 4 11:30 4 23:00\n（開團日 開團時間 零打日 零打時間 排程日 排程時間）"))
-            return
-        
-        parts_list = parts.split()
-        if len(parts_list) < 6:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 格式錯誤，請輸入：開團設定 3 20:00 4 11:30 4 23:00 [12] [60]\n（開團日 開團時間 零打日 零打時間 排程日 排程時間 可選：報名人數上限 可選：單價）"))
-            return
-        
-        try:
-            open_days = parts_list[0]
-            open_time = parts_list[1]
-            zero_days = parts_list[2]
-            zero_time = parts_list[3]
-            schedule_days = parts_list[4]
-            schedule_time = parts_list[5]
-            
-            signup_limit = None
-            if len(parts_list) >= 7:
-                signup_limit = int(parts_list[6])
-                if signup_limit < 1 or signup_limit > 100:
-                    raise ValueError("signup_limit out of range")
-            
-            price = None
-            if len(parts_list) >= 8:
-                price = int(parts_list[7])
-                if price < 30 or price > 200:
-                    raise ValueError("price out of range")
-            
-            open_days_list = [int(d.strip()) for d in open_days.split(',') if d.strip().isdigit()]
-            if not open_days_list or any(d < 1 or d > 7 for d in open_days_list):
-                raise ValueError
-            
-            zero_days_list = [int(d.strip()) for d in zero_days.split(',') if d.strip().isdigit()]
-            if not zero_days_list or any(d < 1 or d > 7 for d in zero_days_list):
-                raise ValueError
-            
-            schedule_days_list = [int(d.strip()) for d in schedule_days.split(',') if d.strip().isdigit()]
-            if not schedule_days_list or any(d < 1 or d > 7 for d in schedule_days_list):
-                raise ValueError
-            
-            open_time_parts = open_time.split(':')
-            if len(open_time_parts) != 2:
-                raise ValueError
-            open_hour = int(open_time_parts[0])
-            open_minute = int(open_time_parts[1])
-            if open_hour < 0 or open_hour > 23 or open_minute < 0 or open_minute > 59:
-                raise ValueError
-            
-            zero_time_parts = zero_time.split(':')
-            if len(zero_time_parts) != 2:
-                raise ValueError
-            zero_hour = int(zero_time_parts[0])
-            zero_minute = int(zero_time_parts[1])
-            if zero_hour < 0 or zero_hour > 23 or zero_minute < 0 or zero_minute > 59:
-                raise ValueError
-            
-            schedule_time_parts = schedule_time.split(':')
-            if len(schedule_time_parts) != 2:
-                raise ValueError
-            schedule_hour = int(schedule_time_parts[0])
-            schedule_minute = int(schedule_time_parts[1])
-            if schedule_hour < 0 or schedule_hour > 23 or schedule_minute < 0 or schedule_minute > 59:
-                raise ValueError
-            
-            set_auto_open_config(group_id, 'auto_open_days', open_days)
-            set_auto_open_config(group_id, 'auto_open_time', open_time)
-            set_zero_play_open_config(group_id, 'zero_play_open_days', zero_days)
-            set_zero_play_open_config(group_id, 'zero_play_open_time', zero_time)
-            set_zero_play_open_triggered(group_id, False)
-            set_schedule_config(group_id, 'schedule_days', schedule_days)
-            set_schedule_config(group_id, 'schedule_time', schedule_time)
-            
-            cur = get_cursor()
-            if cur:
-                if signup_limit is not None:
-                    cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'signup_limit', %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, str(signup_limit), str(signup_limit)))
-                if price is not None:
-                    cur.execute("INSERT INTO config (group_id, key, value) VALUES (%s, 'price', %s) ON CONFLICT (group_id, key) DO UPDATE SET value = %s", (group_id, str(price), str(price)))
-            
-            day_names = {1: "週一", 2: "週二", 3: "週三", 4: "週四", 5: "週五", 6: "週六", 7: "週日"}
-            open_display = ", ".join([day_names.get(d, str(d)) for d in open_days_list])
-            zero_display = ", ".join([day_names.get(d, str(d)) for d in zero_days_list])
-            schedule_display = ", ".join([day_names.get(d, str(d)) for d in schedule_days_list])
-            
-            limit_msg = f"\n  報名人數上限：{signup_limit} 人" if signup_limit else ""
-            price_msg = f"\n  單價：{price} 元" if price else ""
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 開團設定已設定：\n  自動開團：{open_display} {open_time}\n  零打開放：{zero_display} {zero_time}\n  自動排程：{schedule_display} {schedule_time}{limit_msg}{price_msg}\n\n※ 自動開團後僅年繳會員可報名\n※ 零打開放後所有人都可報名\n※ 自動排程結束活動並發送名單"))
-        except ValueError as e:
-            if "signup_limit out of range" in str(e) or "price out of range" in str(e):
-                line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 數值超出範圍：人數上限 1-100 人，單價 30-200 元"))
-            else:
-                line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 格式錯誤，請輸入：開團設定 3 20:00 4 11:30 4 23:00 [12] [60]\n（開團日 開團時間 零打日 零打時間 排程日 排程時間 可選：報名人數上限 可選：單價）"))
-        except:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 格式錯誤，請輸入：開團設定 3 20:00 4 11:30 4 23:00 [12] [60]\n（開團日 開團時間 零打日 零打時間 排程日 排程時間 可選：報名人數上限 可選：單價）"))
-        return
-
-    if text == "測試" and user_id == ADMIN_ID:
-        run_bot_test(group_id, reply_token, price)
-        return
-
-    if text == "開團功能測試" and user_id == ADMIN_ID:
-        run_open_group_test(group_id, reply_token)
+    # ── 所有人 ─────────────────────────────────────────────────
+    if text in ("幫助", "help"):
+        reply(reply_token, build_help_message(user_id, group_id))
         return
 
     if text == "查帳":
-        count = get_count(user_id, group_id)
+        count, amount = get_balance(user_id, group_id)
         if is_yearly_member(user_id, group_id):
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"@{user_name} 目前 {count} 次，應繳 0 元（年繳會員）"))
+            reply(reply_token, f"@{user_name} 目前 {count} 次，應繳 0 元（年繳會員）")
         else:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"@{user_name} 目前 {count} 次，應繳 {count*price} 元"))
+            reply(reply_token, f"@{user_name} 目前 {count} 次，應繳 {amount} 元")
+        return
+
+    if text == "群組帳單":
+        reply(reply_token, build_group_bill(group_id))
         return
 
     if text == "名單":
         if not is_event_active(group_id):
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="目前沒有進行中的活動"))
-            return
-        cur = get_cursor()
-        if not cur:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 資料庫連線失敗"))
-            return
-        cur.execute("""
-            SELECT s.user_id, COALESCE(u.name, s.name), COALESCE(s.count, 0)
-            FROM signups s
-            LEFT JOIN users u ON s.user_id = u.user_id AND s.group_id = u.group_id
-            WHERE s.group_id = %s
-            ORDER BY COALESCE(s.count, 0) DESC
-        """, (group_id,))
-        rows = cur.fetchall()
-        
-        if not rows:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="📋 目前無人報名"))
-            return
-        
-        total_count = sum(r[2] for r in rows)
-        limit = get_signup_limit(group_id)
-        msg = "🏀 打球名單：\n\n"
-        for idx, (uid, name, count) in enumerate(rows, 1):
-            # Get display name - try multiple sources
-            if not name or len(name) <= 4:
-                # Step 1: Try signups table
-                cur.execute("SELECT name FROM signups WHERE user_id=%s AND group_id=%s", (uid, group_id))
-                signup_row = cur.fetchone()
-                if signup_row and signup_row[0] and len(signup_row[0]) > 4:
-                    name = signup_row[0]
-                    update_user_name(uid, group_id, name)
-                else:
-                    # Step 2: Try group member API
-                    api_name = fetch_group_member_name(uid, group_id)
-                    if api_name:
-                        name = api_name
-                        update_user_name(uid, group_id, api_name)
-            if not name:
-                name = uid[-4:]
-            display_name = name
-            name_prefix = "" if len(name) <= 4 else "@"
-            member_tag = " [年繳]" if is_yearly_member(uid, group_id) else ""
-            msg += f"{idx}. {name_prefix}{display_name} ({count}人){member_tag}\n"
-        msg += "----------------------\n"
-        msg += f"👥 報名：{total_count} 人 / 上限：{limit} 人"
-        line_bot_api.reply_message(reply_token, TextSendMessage(text=msg))
+            reply(reply_token, "目前沒有進行中的活動")
+        else:
+            reply(reply_token, build_list_message(group_id))
         return
 
-    signup_prefixes = ["今天打球", "明天打球"]
-    for prefix in signup_prefixes:
-        if text == f"{prefix}+1" or text == f"{prefix}+":
-            if is_event_active(group_id):
-                remaining = get_event_remaining_hours(group_id)
-                line_bot_api.reply_message(reply_token, TextSendMessage(text=f"⚠️ 活動進行中，請等待結束後再開團（剩餘 {remaining} 小時）"))
-                return
-            count = coach_open_event(user_id, group_id, user_name)
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"報名成功，累計人數 {count} 人"))
+    if text == "管理員名單":
+        lines = ["👑 管理員名單："]
+        if ADMIN_ID:
+            lines.append(f"  {fmt_name(get_user_name(ADMIN_ID, group_id))}（超級管理員）")
+        for uid, name in get_group_admins(group_id):
+            if uid != ADMIN_ID:
+                lines.append(f"  {fmt_name(name or uid[-4:])}")
+        reply(reply_token, "\n".join(lines))
+        return
+
+    # ── 超級管理員 ───────────────────────────────────────────────
+    if is_super:
+        if text == "狀態":
+            reply(reply_token, build_status_message(group_id))
+            return
+        if text == "全部帳單":
+            reply(reply_token, build_all_bills())
+            return
+        if text == "重置全部":
+            reset_group(group_id)
+            reply(reply_token, "✅ 已清除本群組所有紀錄資料（管理員與年繳名單保留）")
+            return
+        if text == "退出群組" and in_group:
+            clear_group_data(group_id)
+            reply(reply_token, "👋 已清除所有資料，即將退出群組...")
+            if source_type == "group":
+                line_bot_api.leave_group(group_id)
+            else:
+                line_bot_api.leave_room(group_id)
             return
 
-    if text.startswith("+"):
-        if not is_event_active(group_id):
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="活動尚未開始"))
-            return
-        
-        allow_result = should_allow_signup(user_id, group_id)
-        if isinstance(allow_result, tuple):
-            allowed, remaining = allow_result
-            if not allowed:
-                line_bot_api.reply_message(reply_token, TextSendMessage(text=f"⚠️ 目前僅開放年繳會員報名，{remaining} 分鐘後開放所有人"))
+    # ── 群組管理員 ───────────────────────────────────────────────
+    if is_admin:
+        if text.startswith("設定單價"):
+            value = _parse_int_arg(text)
+            if value is None or value < 0:
+                reply(reply_token, "❌ 格式錯誤，請輸入：設定單價 數字")
                 return
-        elif not allow_result:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="⚠️ 目前僅開放年繳會員報名"))
+            repriced = set_price(group_id, value)
+            extra = f"\n（本次活動已報名的 {repriced} 人次一併調整，之前場次不受影響）" if repriced else ""
+            reply(reply_token, f"✅ 單價已設定為 {value} 元{extra}")
             return
-        
-        if text == "+":
-            n = 1
+
+        if text.startswith("設定報名人數上限"):
+            value = _parse_int_arg(text)
+            if value is None or value <= 0:
+                reply(reply_token, "❌ 格式錯誤，請輸入：設定報名人數上限 數字")
+                return
+            set_signup_limit(group_id, value)
+            reply(reply_token, f"✅ 報名人數上限已設定為 {value} 人")
+            return
+
+        if text.startswith("設定活動時間"):
+            value = _parse_int_arg(text)
+            if value is None or value <= 0:
+                reply(reply_token, "❌ 格式錯誤，請輸入：設定活動時間 小時")
+                return
+            set_event_duration(group_id, value)
+            reply(reply_token, f"✅ 活動時間已設定為 {value} 小時（從下次開團開始）")
+            return
+
+        if text == "活動結束":
+            reply(reply_token, "✅ 活動已結束" if end_event(group_id) else "目前沒有進行中的活動")
+            return
+
+        if text.startswith("已繳"):
+            targets = collect_targets(event, "已繳", text, user_id, user_name, group_id)
+            if not targets:
+                reply(reply_token, "❌ 請使用「已繳 @人」格式（可一次 @多人，自己用「我」）")
+                return
+            for uid, _ in targets:
+                mark_paid(uid, group_id)
+            names = ", ".join(fmt_name(n) for _, n in targets)
+            reply(reply_token, f"✅ 已清除 {names} 的帳目（目前 0 次）")
+            return
+
+        if text.startswith("年繳加入") or text.startswith("年繳移除"):
+            command = text[:4]
+            targets = collect_targets(event, command, text, user_id, user_name, group_id)
+            if not targets:
+                reply(reply_token, f"❌ 請使用「{command} @人」格式（可一次 @多人，自己用「我」）")
+                return
+            for uid, name in targets:
+                if command == "年繳加入":
+                    add_yearly_member(uid, group_id, name)
+                else:
+                    remove_yearly_member(uid, group_id)
+            names = ", ".join(fmt_name(n) for _, n in targets)
+            action = "設為年繳會員" if command == "年繳加入" else "移出年繳會員"
+            reply(reply_token, f"✅ 已將 {names} {action}")
+            return
+
+        if text == "年繳名單":
+            rows = get_yearly_members(group_id)
+            if not rows:
+                reply(reply_token, "📋 目前沒有年繳會員")
+            else:
+                lines = ["📋 年繳會員名單："]
+                lines += [f"  {fmt_name(name or uid[-4:])}" for uid, name in rows]
+                reply(reply_token, "\n".join(lines))
+            return
+
+        if text == "年繳全部移除":
+            count = remove_all_yearly_members(group_id)
+            reply(reply_token, f"✅ 已移除全部 {count} 位年繳會員" if count else "📋 目前沒有年繳會員")
+            return
+
+        if (text.startswith("管理員加入") or text.startswith("管理員移除")) and in_group:
+            command = text[:5]
+            targets = collect_targets(event, command, text, user_id, user_name, group_id)
+            if not targets:
+                reply(reply_token, f"❌ 請使用「{command} @人」格式（可一次 @多人）")
+                return
+            done, skipped = [], []
+            for uid, name in targets:
+                if is_super_admin(uid):
+                    skipped.append(name)
+                elif command == "管理員加入":
+                    add_group_admin(group_id, uid, name, user_id)
+                    done.append(name)
+                elif remove_group_admin(group_id, uid):
+                    done.append(name)
+                else:
+                    skipped.append(name)
+            parts = []
+            if done:
+                action = "設為管理員" if command == "管理員加入" else "移除管理員"
+                parts.append(f"✅ 已將 {', '.join(fmt_name(n) for n in done)} {action}")
+            if skipped:
+                why = "已是超級管理員" if command == "管理員加入" else "不是本群組管理員或無法移除"
+                parts.append(f"⚠️ {', '.join(fmt_name(n) for n in skipped)}：{why}")
+            reply(reply_token, "\n".join(parts))
+            return
+
+    # ── 開團、報名、扣次數 ───────────────────────────────────────
+    if text in ("今天打球+1", "今天打球+", "明天打球+1", "明天打球+"):
+        result = open_event(group_id, user_id, user_name)
+        if result.status == "active":
+            reply(reply_token, f"⚠️ 活動進行中，請等待結束後再開團（剩餘 {result.remaining_hours} 小時）")
         else:
-            try:
-                n = int(text.lstrip("+"))
-            except:
-                n = 0
+            reply(reply_token, f"報名成功，累計人數 {result.total} 人")
+        return
+
+    if text.startswith("+"):
+        n = parse_delta(text, "+")
         if n <= 0:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 請輸入有效整數（如 +、+5）"))
+            reply(reply_token, "❌ 請輸入有效整數（如 +、+5）")
             return
         max_n = get_max_per_action()
         if n > max_n:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"⚠️ 單次最多 +{max_n} 次"))
+            reply(reply_token, f"⚠️ 單次最多 +{max_n} 次")
             return
-        limit = get_signup_limit(group_id)
-        current_total = get_total_count(group_id)
-        if current_total + n > limit:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"⚠️ 人數已滿（{current_total}/{limit}），無法報名"))
-            return
-        
-        first_signup = not is_signed_up(user_id, group_id)
-        if first_signup:
-            signed_up = atomic_signup(user_id, group_id, user_name)
-            if not signed_up:
-                current = get_signup_count(group_id)
-                line_bot_api.reply_message(reply_token, TextSendMessage(text=f"⚠️ 報名人數已滿（{current}/{limit}）"))
-                return
-        
-        add_count(user_id, group_id, n, user_name)
-        add_total_count(group_id, n)
-        count = get_total_count(group_id)
-        if first_signup:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"報名成功，累計人數 {count} 人"))
+        result = add_signup(group_id, user_id, user_name, n)
+        if result.status == "no_event":
+            reply(reply_token, "活動尚未開始")
+        elif result.status == "full":
+            reply(reply_token, f"⚠️ 人數已滿（{result.total}/{result.limit}），無法報名")
         else:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 累計人數 {count} 人"))
+            reply(reply_token, _signup_reply(result))
         return
 
     if text.startswith("-"):
-        if not is_event_active(group_id):
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="⚠️ 活動尚未開始或已結束"))
-            return
-        if not is_signed_up(user_id, group_id):
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="請先「+1」報到"))
-            return
-        if text == "-":
-            n = 1
-        else:
-            try:
-                n = int(text.lstrip("-"))
-            except:
-                n = 0
+        n = parse_delta(text, "-")
         if n <= 0:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text="❌ 請輸入有效整數（如 -、-5）"))
+            reply(reply_token, "❌ 請輸入有效整數（如 -、-5）")
             return
-        current_count = get_signup_count_for_user(user_id, group_id)
-        if n > current_count:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"⚠️ 次數不足，目前最多可扣 {current_count} 次"))
-            return
-        cur = get_cursor()
-        if cur:
-            cur.execute("UPDATE users SET count = GREATEST(count - %s, 0) WHERE user_id=%s AND group_id=%s", (n, user_id, group_id))
-            cur.execute("UPDATE events SET total_count = GREATEST(total_count - %s, 0) WHERE group_id=%s", (n, group_id))
-            if current_count - n == 0:
-                cur.execute("DELETE FROM signups WHERE user_id=%s AND group_id=%s", (user_id, group_id))
-            else:
-                cur.execute("UPDATE signups SET count = GREATEST(count - %s, 0) WHERE user_id=%s AND group_id=%s", (n, user_id, group_id))
-        count = get_total_count(group_id)
-        if count < 0:
-            count = 0
-        if current_count - n == 0:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"本次不報名，累計人數 {count} 人"))
+        result = remove_signup(group_id, user_id, n)
+        if result.status == "no_event":
+            reply(reply_token, "⚠️ 活動尚未開始或已結束")
+        elif result.status == "not_signed_up":
+            reply(reply_token, "請先「+1」報到")
+        elif result.status == "insufficient":
+            reply(reply_token, f"⚠️ 次數不足，目前最多可扣 {result.user_count} 次")
         else:
-            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"✅ 累計人數 {count} 人"))
+            reply(reply_token, _minus_reply(result))
         return
+
+
+@handler.add(JoinEvent)
+def handle_join(event) -> None:
+    reply(
+        event.reply_token,
+        "大家好！我是記帳機器人，專門用來管理球場活動報名和記帳。\n\n"
+        "有任何問題請輸入「幫助」查看完整指令列表！",
+    )
+
+
+# ══════════════════════════════════════════════════════════════════
+# HTTP 路由
+# ══════════════════════════════════════════════════════════════════
+
+@app.get("/")
+@app.head("/")
+async def health_check() -> str:
+    # 給 cron-job.org 定時 ping，讓 Render 免費方案不休眠
+    return "OK"
+
+
+@app.get("/me")
+async def bot_me() -> dict:
+    return {"bot_user_id": await run_in_threadpool(get_bot_user_id)}
+
+
+@app.head("/callback")
+async def callback_head() -> str:
+    return "OK"
+
+
+@app.post("/callback")
+async def callback(request: Request) -> str:
+    body = (await request.body()).decode()
+    signature = request.headers.get("X-Line-Signature", "")
+    try:
+        # 在背景執行緒處理，等 LINE API 或資料庫時不會擋住其他訊息
+        await run_in_threadpool(handler.handle, body, signature)
+    except InvalidSignatureError:
+        return "Invalid signature"
+    except Exception:
+        log.exception("Webhook error")
+        return "Error"
+    return "OK"
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    await run_in_threadpool(init_tables)
+    await run_in_threadpool(get_bot_user_id)

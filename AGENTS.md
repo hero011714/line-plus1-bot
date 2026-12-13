@@ -25,8 +25,8 @@ pip install -r requirements.txt
 Whenever adding a new dependency, ensure it is appended to `requirements.txt`.
 
 ### Testing
-There is currently no formal test suite. All new features or refactors MUST include unit tests using `pytest`.
-When implementing tests, create a `tests/` directory and use standard pytest conventions.
+Tests live in `tests/` and run against a real PostgreSQL database. Set `TEST_DATABASE_URL` (e.g. `postgresql://postgres@localhost:5432/postgres?sslmode=disable`); without it the tests are skipped. **Never point it at the production database** — each test drops and recreates the tables.
+All new features or refactors MUST include tests.
 
 **Run all tests**:
 ```bash

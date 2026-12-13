@@ -18,3 +18,4 @@ build/
 .env
 fix_secrets.py
 test_pw.py
+backup_*.json
