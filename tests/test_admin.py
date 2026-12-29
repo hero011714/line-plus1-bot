@@ -7,7 +7,7 @@ from tests.helpers import balance
 def test_paid_with_self_and_mentions(say):
     say("U_SUPER", "打球+1")
     say("U_A", "+1")
-    assert say("U_SUPER", "已繳 我", mentions=["U_A"]) == "✅ 已清除 @Alice, @社長Willie 的帳目（目前 0 次）"
+    assert say("U_SUPER", "已繳 我", mentions=["U_A"]) == "✅ 已清除 Alice, 社長Willie 的帳目（目前 0 次）"
     assert balance("U_SUPER") == (0, 0) and balance("U_A") == (0, 0)
     assert say("U_C", "群組帳單") == "✅ 目前無欠款"
 
@@ -15,13 +15,13 @@ def test_paid_with_self_and_mentions(say):
 def test_paid_can_target_super_admin(say):
     say("U_SUPER", "打球+1")
     say("U_SUPER", "管理員加入", mentions=["U_A"])
-    assert "@社長Willie" in say("U_A", "已繳", mentions=["U_SUPER"])
+    assert "社長Willie" in say("U_A", "已繳", mentions=["U_SUPER"])
     assert balance("U_SUPER") == (0, 0)
 
 
 def test_paid_by_plain_name_and_errors(say):
     say("U_B", "打球+1")
-    assert say("U_SUPER", "已繳 Bobby") == "✅ 已清除 @Bobby 的帳目（目前 0 次）"
+    assert say("U_SUPER", "已繳 Bobby") == "✅ 已清除 Bobby 的帳目（目前 0 次）"
     assert say("U_SUPER", "已繳").startswith("❌")
     assert say("U_SUPER", "已繳 不存在的人").startswith("❌")
 
@@ -29,22 +29,101 @@ def test_paid_by_plain_name_and_errors(say):
 def test_settings_validation(say):
     assert say("U_SUPER", "設定單價 abc") == "❌ 格式錯誤，請輸入：設定單價 數字"
     assert say("U_SUPER", "設定報名人數上限 0") == "❌ 格式錯誤，請輸入：設定報名人數上限 數字"
-    assert say("U_SUPER", "設定活動時間 x") == "❌ 格式錯誤，請輸入：設定活動時間 小時"
+    assert say("U_SUPER", "設定活動時間 3") == "活動已改成不會自動結束，打完球請打「活動結束」"
 
 
 def test_all_bills_across_groups(say):
     say("U_A", "打球+1")
+    assert "還沒綁定社團" in say("U_B", "打球+1", group_id="G_OTHER")  # 第一次先提醒
     say("U_B", "打球+1", group_id="G_OTHER")
     text = say("U_SUPER", "全部帳單")
     assert "【群組G_TEST】" in text and "【群組G_OTHER】" in text
     assert text.index("Alice") > text.index("【群組G_TEST】")
 
 
-def test_status(say):
-    say("U_SUPER", "年繳加入", mentions=["U_A"])
-    say("U_B", "打球+1")
+def test_status(say, dm, clock):
+    say("U_C", "打球+1")
+    say("U_SUPER", "活動結束")
+    clock.advance(minutes=5)
+    dm("U_SUPER", "設定球價 900/12")
+    dm("U_SUPER", "設定場地 晴天 場地費1040 零打200 補助35000")
+    dm("U_SUPER", "設定會費 年繳 7000")
+    say("U_SUPER", "管理員加入", mentions=["U_A"])
+    say("U_SUPER", "年繳加入", mentions=["U_A", "U_B"])
+    say("U_SUPER", "設定社團公告\n每週二 20:00 晴天羽球館")
+    say("U_B", "自動報名 關")
+    clock.advance(minutes=5)
+    say("U_C", "打球+1 晴天")
+    say("U_A", "-1")
+    say("U_D", "+1")
+    main.note_ping()
     text = say("U_SUPER", "狀態")
-    assert "報名人數：2 / 10 人" in text and "會員：1 人" in text
+    assert text == (
+        "📊 系統狀態（群組G_TEST）\n\n"
+        "🏟 場地\n"
+        "  晴天 🟢 進行中（2 人）｜本月 1 場\n"
+        "  未指定場地｜本月 1 場\n"
+        "  👉 打場地名稱（例如「晴天」）看詳細\n\n"
+        "🖥 系統\n"
+        f"  💾 資料庫 {text.split('💾 資料庫 ')[1].split('／')[0]}／500 MB\n"
+        "  ⏱ cron 最後 ping：03/10 11:10（剛剛）\n"
+        "  📨 LINE 推播：本月已用 12／200 則\n"
+        f"  🔖 版本 未知｜啟動於 {text.split('啟動於 ')[1]}"
+    )
+
+    detail = say("U_SUPER", "晴天")
+    assert detail.startswith("🏟 晴天\n\n⚙️ 設定\n  場地費 1040、零打 200、補助 35000／年（52 場，每場 673）、會員免費")
+    assert "人數上限 10｜單次最多 +10｜球價 75／顆" in detail
+    assert "會費 年繳 7,000" in detail
+    assert "🟢 進行中：03/10（二）開團｜報名 2／10，剩 8 位" in detail
+    assert "會員在名單上 0 位，1 位讓出" in detail
+    assert "本月 1 場｜平均 2.0 人｜平均用球 未記錄｜場次盈虧 +33 ✅" in detail
+    assert "最近一場 03/10（二）：2 人｜⚠️ 還沒記用球" in detail
+    assert "群組欠款 460 元（2 人）" in detail  # Carol 60+200、David 200
+    assert "👥 會員 2 位\n  年繳 2｜不自動報名 1 位\n  30 天內沒有人到期" in detail
+    assert "管理員：Alice" in detail
+    assert "社團公告：已設定（每週二 20:00 晴天羽球館）" in detail  # 剛好 15 字，不加…
+    other = say("U_SUPER", "未指定場地")
+    assert other.startswith("🏟 未指定場地") and "目前進行中的是「晴天」" in other
+    assert say("U_SUPER", "火星") == ""  # 不是場地名稱就不回應
+    assert say("U_A", "晴天") == ""  # 其他人不行
+
+
+def test_venue_detail_cash_only_venue(say, dm, clock):
+    say("U_C", "打球+1")
+    say("U_SUPER", "活動結束")
+    dm("U_SUPER", "設定場地 華夏金城 場地費160 零打120 只收零打")
+    detail = dm("U_SUPER", "華夏金城")  # 私訊也能查
+    assert "場地費 160、零打 120、只收零打" in detail
+    assert "👥 這個場地只收零打，會員不會自動列入" in detail
+    assert "本月還沒有場次" in detail and "會費" not in detail
+
+
+def test_status_ping_warning_and_private(say, dm, clock):
+    say("U_C", "打球+1")
+    text = say("U_SUPER", "狀態")
+    assert "還沒收到過 ping" in text
+    main._last_ping_saved = 0
+    main.note_ping()
+    clock.advance(hours=1)
+    assert "超過 30 分鐘沒有 ping" in say("U_SUPER", "狀態")
+    assert dm("U_SUPER", "狀態").startswith("📊 系統狀態（群組G_TEST）")  # 私訊也能看
+    assert say("U_A", "狀態") == ""  # 其他人不行
+
+
+def test_private_group_settings(say, dm):
+    say("U_C", "打球+1")
+    assert dm("U_SUPER", "設定報名人數上限 8") == "✅ 報名人數上限 8 人"
+    assert main.get_signup_limit(GROUP) == 8
+    assert dm("U_SUPER", "設定單價 80").startswith("✅ 群組單價 80 元")
+    assert main.get_price(GROUP) == 80
+    assert dm("U_SUPER", "設定單次上限 5") == "✅ 單次最多 +5"
+    assert say("U_C", "+6") == "⚠️ 單次最多 +5 次"
+    reply = dm("U_SUPER", "設定社團公告\n第一行\n第二行")
+    assert reply == "✅ 「群組G_TEST」的社團公告已更新\n<NEXT>\n📢 社團公告\n\n第一行\n第二行"
+    assert say("U_C", "社團公告") == "📢 社團公告\n\n第一行\n第二行"
+    assert dm("U_SUPER", "刪除社團公告") == "✅ 已刪除社團公告"
+    assert dm("U_A", "設定單價 1") == ""  # 只有你能用
 
 
 # ── 管理員權限 ────────────────────────────────────────────────────
@@ -58,12 +137,12 @@ def test_non_admin_cannot_use_admin_commands(say):
 
 
 def test_group_admin_chain(say):
-    assert say("U_SUPER", "管理員加入", mentions=["U_A"]) == "✅ 已將 @Alice 設為管理員"
-    assert say("U_A", "管理員加入", mentions=["U_B"]) == "✅ 已將 @Bobby 設為管理員"
+    assert say("U_SUPER", "管理員加入", mentions=["U_A"]) == "✅ 已將 Alice 設為管理員"
+    assert say("U_A", "管理員加入", mentions=["U_B"]) == "✅ 已將 Bobby 設為管理員"
     assert say("U_B", "設定單價 70").startswith("✅ 單價已設定為 70 元")
     names = say("U_C", "管理員名單")
     assert "社長Willie（超級管理員）" in names and "Alice" in names and "Bobby" in names
-    assert say("U_B", "管理員移除", mentions=["U_A"]) == "✅ 已將 @Alice 移除管理員"
+    assert say("U_B", "管理員移除", mentions=["U_A"]) == "✅ 已將 Alice 移除管理員"
     assert say("U_A", "設定單價 10") == ""
     assert "無法移除" in say("U_B", "管理員移除", mentions=["U_SUPER"])
 
@@ -76,30 +155,33 @@ def test_group_admin_is_per_group(say):
 def test_high_risk_commands_super_only(say):
     say("U_SUPER", "管理員加入", mentions=["U_A"])
     say("U_B", "打球+1")
-    for command in ("重置全部", "全部帳單", "退出群組", "狀態"):
+    for command in ("全部帳單", "退出群組", "狀態"):
         assert say("U_A", command) == "", command
     assert balance("U_B") == (1, 60)
 
 
 # ── 二次確認 ──────────────────────────────────────────────────────
 
-def test_reset_requires_confirmation(say, clock):
+def test_reset_all_removed(say):
+    say("U_B", "打球+1")
+    assert say("U_SUPER", "重置全部") == ""  # 已經拿掉
+    assert say("U_SUPER", "確認") == ""
+    assert balance("U_B") == (1, 60)
+
+
+def test_confirmation_only_by_requester_and_once(say):
     say("U_SUPER", "管理員加入", mentions=["U_A"])
     say("U_SUPER", "年繳加入", mentions=["U_C"])
-    say("U_B", "打球+1")
-    assert say("U_SUPER", "重置全部").startswith("⚠️ 確定要「重置全部」嗎？")
+    assert say("U_SUPER", "會員全部移除").startswith("⚠️ 確定要「會員全部移除」嗎？")
     assert say("U_A", "確認") == ""  # 別人回確認無效
-    assert balance("U_B") == (1, 60)
-    assert say("U_SUPER", "確認").startswith("✅ 已清除本群組所有紀錄資料")
-    assert balance("U_B") == (0, 0)
-    assert main.is_group_admin("U_A", GROUP)
-    assert main.get_membership("U_C", GROUP) is not None  # 會員保留
+    assert main.get_membership("U_C", GROUP) is not None
+    assert say("U_SUPER", "確認") == "✅ 已移除全部 1 位會員"
     assert say("U_SUPER", "確認") == ""  # 只能用一次
 
 
 def test_confirmation_expires(say, clock):
     say("U_B", "打球+1")
-    say("U_SUPER", "重置全部")
+    say("U_SUPER", "活動取消")
     clock.advance(seconds=61)
     assert say("U_SUPER", "確認") == ""
     assert balance("U_B") == (1, 60)

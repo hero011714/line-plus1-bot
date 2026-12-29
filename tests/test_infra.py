@@ -22,7 +22,7 @@ def test_duplicate_event_processed_once(say):
 
 def test_leading_whitespace_with_mentions(say):
     say("U_A", "打球+1")
-    assert say("U_SUPER", "  已繳", mentions=["U_A"]) == "✅ 已清除 @Alice 的帳目（目前 0 次）"
+    assert say("U_SUPER", "  已繳", mentions=["U_A"]) == "✅ 已清除 Alice 的帳目（目前 0 次）"
 
 
 def test_unknown_names_not_refetched_every_time(say, line):
@@ -92,8 +92,8 @@ def test_migration_from_old_schema(db):
     assert balance("UY", "G60") == (4, 0)
     assert main.get_membership("UY", "G60")[0] == "年繳"
     with main.db_cursor() as cur:
-        cur.execute("SELECT price FROM events WHERE group_id='G50'")
-        assert cur.fetchone()[0] == 50
+        cur.execute("SELECT price, expires_at FROM events WHERE group_id='G50'")
+        assert cur.fetchone() == (50, main.NO_EXPIRY)  # 進行中的活動改成不會自動結束
         cur.execute("SELECT count, member_slot FROM signups WHERE group_id='G50'")
         assert cur.fetchone() == (1, False)
         cur.execute("SELECT COUNT(*) FROM config WHERE key='auto_open_days'")
@@ -101,9 +101,13 @@ def test_migration_from_old_schema(db):
     # 再跑一次不會重複換算
     assert main.init_tables()
     assert balance("U1", "G50") == (3, 150)
-    # 舊活動還能繼續報名
-    assert main.add_signup("G50", "U2", "B", 1).status == "ok"
-    assert balance("U2", "G50") == (1, 50)
+    # 上線前就在的人都算用過第一次免費（老朋友不適用）
+    with main.db_cursor() as cur:
+        cur.execute("SELECT DISTINCT trial_state FROM users")
+        assert cur.fetchall() == [("used",)]
+    # 舊活動還能繼續報名，老朋友照常收費
+    assert main.add_signup("G50", "U1", "A", 1).status == "ok"
+    assert balance("U1", "G50") == (4, 200)
 
 
 def test_http_routes(db):
@@ -143,17 +147,17 @@ def test_real_signed_webhook_end_to_end(db, line):
     with TestClient(main.app) as client:
         for event in (
             _text_event("打球+1", "U_A", "E-open"),
-            _text_event("@Bobby +2", "U_SUPER", "E-admin",
+            _text_event("Bobby +2", "U_SUPER", "E-admin",
                         [{"index": 0, "length": 6, "type": "user", "userId": "U_B"}]),
         ):
             body, sig = _signed_webhook([event])
             assert client.post("/callback", content=body,
                                headers={"X-Line-Signature": sig}).status_code == 200
         # 重送同一個事件不會重複記帳
-        body, sig = _signed_webhook([_text_event("@Bobby +2", "U_SUPER", "E-admin",
+        body, sig = _signed_webhook([_text_event("Bobby +2", "U_SUPER", "E-admin",
                                      [{"index": 0, "length": 6, "type": "user", "userId": "U_B"}])])
         client.post("/callback", content=body, headers={"X-Line-Signature": sig})
     assert line.replies[0].startswith("🏸 開團囉！")
-    assert line.replies[1].startswith("✅ @Bobby +2")
+    assert line.replies[1].startswith("✅ Bobby +2")
     assert len(line.replies) == 2
     assert balance("U_B") == (2, 120)

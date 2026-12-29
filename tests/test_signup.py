@@ -10,13 +10,13 @@ def test_open_and_signup_show_full_list(say):
     assert say("U_A", "+1") == "活動尚未開始，打「打球+1」開團"
     opened = say("U_A", "打球+1")
     assert opened.startswith("🏸 開團囉！")
-    assert "🏸 打球名單（1/10，剩 9 位）：" in opened
-    assert "1. @Alice (1人)" in opened
+    assert "🏸 打球名單\n👥 已報名 1／10 人・剩 9 位" in opened
+    assert "1. Alice" in opened
 
     reply = say("U_B", "+2")
-    assert reply.startswith("✅ @Bobby +2")
-    assert "（3/10，剩 7 位）" in reply
-    assert "2. @Bobby (2人)" in reply
+    assert reply.startswith("✅ Bobby +2")
+    assert "已報名 3／10 人・剩 7 位" in reply
+    assert "2. Bobby\n3. Bobby (+1)" in reply
     assert balance("U_B") == (2, 120)
 
 
@@ -24,7 +24,7 @@ def test_minus(say):
     say("U_A", "打球+1")
     say("U_B", "+3")
     reply = say("U_B", "-1")
-    assert reply.startswith("➖ @Bobby -1") and "2. @Bobby (2人)" in reply
+    assert reply.startswith("➖ Bobby -1") and "2. Bobby\n3. Bobby (+1)" in reply
     assert balance("U_B") == (2, 120)
     assert say("U_B", "-5") == "⚠️ 次數不足，目前最多可扣 2 次"
     reply = say("U_B", "-2")
@@ -40,7 +40,18 @@ def test_old_open_commands_point_to_new_one(say):
 
 def test_cannot_open_twice(say):
     say("U_A", "打球+1")
-    assert say("U_B", "打球+1").startswith("⚠️ 活動進行中")
+    assert say("U_B", "打球+1") == "⚠️ 上一場還沒結束，請管理員打「活動結束」後再開團"
+
+
+def test_admin_open_while_active_finishes_previous(say, clock):
+    say("U_A", "打球+1")
+    say("U_B", "+1")
+    clock.advance(days=7)
+    prompt = say("U_SUPER", "打球+1")
+    assert prompt.startswith("⚠️ 上一場（03/10（二）開團）還沒結束。")
+    assert say("U_SUPER", "確認").startswith("🏸 開團囉！")
+    assert balance("U_B") == (1, 60)  # 上一場的帳還在
+    assert "Bobby 1 場" in say("U_C", "出席統計")  # 上一場有記出席
 
 
 def test_input_validation(say):
@@ -56,11 +67,11 @@ def test_waitlist_and_promotion(say, line):
     say("U_B", "+2")
     assert say("U_C", "+2") == "⚠️ 人數已滿（3/3），無法報名"  # 候補只收 +1
     reply = say("U_C", "+1")
-    assert reply.startswith("⏳ @Carol 已加入候補（第 1 位）")
-    assert "⏳ 候補（1/2）：" in reply
+    assert reply.startswith("⏳ Carol 已加入候補（第 1 位）")
+    assert "⏳ 候補（1／2）" in reply
     say("U_D", "+1")
     assert say("U_E", "+1") == "⚠️ 人數已滿（3/3），候補也已滿"
-    assert say("U_C", "+1") == "⏳ @Carol 已在候補第 1 位"
+    assert say("U_C", "+1") == "⏳ Carol 已在候補第 1 位"
     assert say("U_A", "+1") == "⚠️ 人數已滿（3/3），無法報名"  # 已在名單上的人不排候補
     assert balance("U_C") == (0, 0)  # 候補不收費
 
@@ -75,7 +86,7 @@ def test_waitlisted_can_leave(say):
     say("U_SUPER", "設定報名人數上限 1")
     say("U_A", "打球+1")
     say("U_B", "+1")
-    assert say("U_B", "-1").startswith("➖ @Bobby 退出候補")
+    assert say("U_B", "-1").startswith("➖ Bobby 退出候補")
     assert waitlist() == []
 
 
@@ -101,6 +112,8 @@ def test_raising_limit_promotes_waitlist(say):
 
 def test_concurrent_signups_never_exceed_limit(db):
     """30 個人同時 +1，上限 10 人：剛好 10 人報名，2 人候補。"""
+    from tests.conftest import mark_regulars
+    mark_regulars(["U_OPEN"] + [f"U_{i}" for i in range(30)], GROUP)
     main.set_signup_limit(GROUP, 10)
     main.open_event(GROUP, "U_OPEN", "Opener")
     results = []
@@ -127,11 +140,11 @@ def test_concurrent_signups_never_exceed_limit(db):
 def test_admin_mention_plus_minus(say):
     say("U_SUPER", "打球+1")
     reply = say("U_SUPER", "+2", mentions=["U_A"])
-    assert reply.startswith("✅ @Alice +2") and "（3/10" in reply
+    assert reply.startswith("✅ Alice +2") and "已報名 3／10 人" in reply
     assert balance("U_A") == (2, 120)
-    assert say("U_SUPER", "-1", mentions=["U_A"]).startswith("➖ @Alice -1")
-    assert say("U_SUPER", "-1", mentions=["U_B"]) == "@Bobby 不在名單上"
-    assert say("U_SUPER", "-9", mentions=["U_A"]) == "⚠️ 次數不足，@Alice 目前最多可扣 1 次"
+    assert say("U_SUPER", "-1", mentions=["U_A"]).startswith("➖ Alice -1")
+    assert say("U_SUPER", "-1", mentions=["U_B"]) == "Bobby 不在名單上"
+    assert say("U_SUPER", "-9", mentions=["U_A"]) == "⚠️ 次數不足，Alice 目前最多可扣 1 次"
 
 
 def test_non_admin_mention_plus_signs_up_self(say):
@@ -149,31 +162,13 @@ def test_end_event_keeps_balance(say):
     assert say("U_SUPER", "活動結束") == "目前沒有進行中的活動"
 
 
-def test_event_expires(say, clock):
-    say("U_SUPER", "設定活動時間 2")
+def test_event_never_expires_automatically(say, clock):
     say("U_A", "打球+1")
-    clock.advance(hours=2, seconds=1)
-    assert say("U_B", "+1") == "活動尚未開始，打「打球+1」開團"
-    assert say("U_B", "名單") == "目前沒有進行中的活動"
-    assert say("U_B", "打球+1").startswith("🏸 開團囉！")  # 可以重新開團
-
-
-def test_cleanup_removes_expired_event(say, clock):
-    say("U_A", "打球+1")
-    clock.advance(hours=31)
+    clock.advance(days=6)  # 提早一週開團，會員有時間 -1
     main.cleanup_stale_data()
-    with main.db_cursor() as cur:
-        cur.execute("SELECT COUNT(*) FROM signups")
-        assert cur.fetchone()[0] == 0
-    assert balance("U_A") == (1, 60)
-
-
-def test_event_duration_is_per_group(say):
-    say("U_SUPER", "設定活動時間 2")
-    say("U_A", "打球+1")
-    say("U_A", "打球+1", group_id="G_OTHER")
-    assert main.get_event_remaining_hours(GROUP) == 2
-    assert main.get_event_remaining_hours("G_OTHER") == 30
+    assert main.is_event_active(GROUP)
+    assert say("U_B", "+1").startswith("✅ Bobby +1")
+    assert say("U_SUPER", "活動結束") == "✅ 活動已結束"
 
 
 # ── 單價 ──────────────────────────────────────────────────────────
@@ -203,3 +198,21 @@ def test_minus_refunds_at_event_price(say):
     say("U_SUPER", "設定單價 100")
     say("U_B", "-1")
     assert balance("U_B") == (1, 60)
+
+
+def test_list_format(say):
+    say("U_SUPER", "設定報名人數上限 4")
+    say("U_SUPER", "年繳加入", mentions=["U_A"])
+    say("U_B", "打球+1")
+    say("U_A", "+1")
+    reply = say("U_C", "+1")
+    assert reply == (
+        "✅ Carol +1\n\n"
+        "🏸 打球名單\n"
+        "👥 已報名 4／4 人・已額滿 🈵\n\n"
+        "1. Alice [年繳]\n"
+        "2. Alice (+1)\n"  # 帶的朋友列在本人正下方
+        "3. Bobby\n"
+        "4. Carol\n\n"
+        "⏳ 候補（0／2）：額滿後 +1 可排候補"
+    )

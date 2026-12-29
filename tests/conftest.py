@@ -28,8 +28,21 @@ if project_root not in sys.path:
 import main
 
 GROUP = "G_TEST"
+REGULARS = ("U_SUPER", "U_A", "U_B", "U_C", "U_D", "U_E")
+
+
+def mark_regulars(user_ids, *groups):
+    with main.db_cursor() as cur:
+        for gid in groups:
+            for uid in user_ids:
+                cur.execute(
+                    "INSERT INTO users (user_id, group_id, trial_state) VALUES (%s, %s, 'used') "
+                    "ON CONFLICT (user_id, group_id) DO UPDATE SET trial_state = 'used'",
+                    (uid, gid),
+                )
 TABLES = ("users", "config", "signups", "events", "yearly_members", "group_admins",
-          "members", "waitlist", "processed_events")
+          "members", "waitlist", "processed_events", "announcements", "attendance",
+          "venues", "event_ledger", "finance_entries", "group_links")
 
 
 def pytest_collection_modifyitems(config, items):
@@ -49,6 +62,8 @@ def db():
         for table in TABLES:
             cur.execute(f"DROP TABLE IF EXISTS {table}")
     assert main.init_tables()
+    # 標準測試成員當作上線前就在的老朋友（不適用第一次零打免費）
+    mark_regulars(REGULARS, GROUP, "G_OTHER")
     yield main
 
 
@@ -61,14 +76,17 @@ class FakeLine:
         self.pushes: list[tuple[str, str]] = []
         self.mentioned: list[list[str]] = []
         self.api = MagicMock()
+        # 一次回覆多則時，用 NEXT 分隔
         self.api.reply_message.side_effect = lambda req: self.replies.append(
-            self._render(req.messages[0]))
+            "\n<NEXT>\n".join(self._render(m) for m in req.messages))
         self.api.push_message.side_effect = lambda req: self.pushes.append(
             (req.to, self._render(req.messages[0])))
         self.api.get_group_member_profile.side_effect = self._profile
         self.api.get_room_member_profile.side_effect = self._profile
         self.api.get_profile.side_effect = lambda uid: self._profile(None, uid)
         self.api.get_bot_info.return_value = SimpleNamespace(user_id="U_BOT")
+        self.api.get_message_quota.return_value = SimpleNamespace(type="limited", value=200)
+        self.api.get_message_quota_consumption.return_value = SimpleNamespace(total_usage=12)
         self.api.get_group_summary.side_effect = lambda gid: SimpleNamespace(group_name=f"群組{gid}")
 
     def _render(self, message) -> str:
@@ -101,6 +119,8 @@ def line(monkeypatch):
         "U_C": "Carol",
         "U_D": "David",
         "U_E": "Emily",
+        "U_NEW": "Newbie",
+        "U_NEW2": "Rookie",
     })
     monkeypatch.setattr(main, "line_bot_api", fake.api)
     monkeypatch.setattr(main, "_bot_user_id", "U_BOT")
@@ -127,7 +147,10 @@ def make_event(text: str, user_id: str, group_id: str = GROUP, mentions: list[st
         text=full,
         mention=SimpleNamespace(mentionees=mentionees) if mentionees else None,
     )
-    source = SimpleNamespace(type="group", group_id=group_id, user_id=user_id)
+    if group_id is None:  # 私訊
+        source = SimpleNamespace(type="user", user_id=user_id)
+    else:
+        source = SimpleNamespace(type="group", group_id=group_id, user_id=user_id)
     return SimpleNamespace(source=source, message=message, reply_token="token",
                            webhook_event_id=event_id)
 
@@ -141,6 +164,14 @@ def say(db, line):
         main.handle_message(make_event(text, user_id, group_id, mentions, line.names, event_id))
         return line.replies[-1] if len(line.replies) > before else ""
     return _say
+
+
+@pytest.fixture
+def dm(say):
+    """模擬私訊機器人，回傳機器人的回覆。"""
+    def _dm(user_id: str, text: str) -> str:
+        return say(user_id, text, group_id=None)
+    return _dm
 
 
 class Clock:
