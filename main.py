@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import math
 import os
 import re
 import threading
@@ -385,6 +384,21 @@ def init_tables() -> bool:
                     created_by TEXT DEFAULT ''
                 )
             """)
+            # 社團經費：一筆一筆的收支（正數收入、負數支出），餘額＝總和
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS fund_entries (
+                    id BIGSERIAL PRIMARY KEY,
+                    group_id TEXT NOT NULL,
+                    entry_date DATE NOT NULL,
+                    amount INTEGER NOT NULL,
+                    category TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS fund_entries_group "
+                        "ON fund_entries (group_id, entry_date)")
             cur.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS venue TEXT NOT NULL DEFAULT ''")
             # 多個群組共用一個社團：活動記在實際開團的群組，club_id 指向社團
             cur.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS club_id TEXT")
@@ -567,9 +581,16 @@ def get_signup_limit(group_id: str) -> int:
         return _get_config_int(cur, group_id, "signup_limit", DEFAULT_SIGNUP_LIMIT)
 
 
-def get_max_per_action() -> int:
+def get_max_per_action(group_id: str = "default") -> int:
+    """單次最多 +幾（每個社團各自設定，沒設定就用預設值）。"""
     with db_cursor() as cur:
-        return _get_config_int(cur, "default", "max_per_action", DEFAULT_MAX_PER_ACTION)
+        return _max_per_action(cur, group_id)
+
+
+def _max_per_action(cur, group_id: str) -> int:
+    # 社團沒設定時沿用舊版的全域設定（"default"），升級後不會跑掉
+    fallback = _get_config_int(cur, "default", "max_per_action", DEFAULT_MAX_PER_ACTION)
+    return _get_config_int(cur, group_id, "max_per_action", fallback)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -699,8 +720,45 @@ def is_super_admin(user_id: str) -> bool:
     return bool(ADMIN_ID) and user_id == ADMIN_ID
 
 
+def get_leader(group_id: str) -> str | None:
+    """社團的團長（每個社團最多一位）。"""
+    with db_cursor() as cur:
+        return _get_config_text(cur, group_id, "club_leader")
+
+
+def led_clubs(user_id: str) -> list[str]:
+    """這個人擔任團長的社團。"""
+    with db_cursor() as cur:
+        cur.execute("SELECT group_id FROM config WHERE key='club_leader' AND value=%s "
+                    "ORDER BY group_id", (user_id,))
+        return [r[0] for r in cur.fetchall()]
+
+
+def is_leader(user_id: str, group_id: str) -> bool:
+    return bool(user_id) and get_leader(group_id) == user_id
+
+
+def is_owner(user_id: str, group_id: str) -> bool:
+    """在這個社團擁有最高權限：超級管理員或團長。"""
+    return is_super_admin(user_id) or is_leader(user_id, group_id)
+
+
+def set_leader(group_id: str, user_id: str) -> str | None:
+    """設定團長（原本的團長就卸任）。回傳原本的團長。"""
+    with db_cursor() as cur:
+        previous = _get_config_text(cur, group_id, "club_leader")
+        _set_config(cur, group_id, "club_leader", user_id)
+    return previous
+
+
+def remove_leader(group_id: str) -> bool:
+    with db_cursor() as cur:
+        cur.execute("DELETE FROM config WHERE group_id=%s AND key='club_leader'", (group_id,))
+        return cur.rowcount > 0
+
+
 def is_group_admin(user_id: str, group_id: str) -> bool:
-    if is_super_admin(user_id):
+    if is_owner(user_id, group_id):
         return True
     with db_cursor() as cur:
         cur.execute(
@@ -1116,7 +1174,7 @@ def open_event(group_id: str, user_id: str, name: str,
             if venue is None:
                 cur.execute("SELECT 1 FROM venues WHERE group_id=%s LIMIT 1", (group_id,))
                 if cur.fetchone():
-                    # 有設定場地、但不知道這次在哪打：請對方寫上場地名稱，避免盈虧算錯
+                    # 有設定場地、但不知道這次在哪打：請對方寫上場地名稱，避免場地費扣錯
                     return SignupResult("need_venue")
         price = _get_config_int(cur, group_id, "price", DEFAULT_PRICE)
         if venue and venue.casual_price is not None:
@@ -1301,8 +1359,9 @@ def is_event_active(group_id: str, chat: str | None = None) -> bool:
 
 
 def _finish_event(cur, group_id: str, chat: str | None = None) -> None:
-    """結束一場：記下出席與本場收支，再清掉名單。"""
+    """結束一場：記下出席、從社團經費扣場地費，再清掉名單。"""
     _record_attendance(cur, group_id, chat)
+    _charge_court_fee(cur, group_id, chat)
     _finalize_ledger(cur, group_id, chat)
     _clear_event(cur, chat or group_id)
 
@@ -1461,7 +1520,7 @@ def build_my_attendance(user_id: str, user_name: str, group_id: str) -> str:
 
 
 # ══════════════════════════════════════════════════════════════════
-# 盈虧：場地、每場收支、會費、其他收支（只有超級管理員能在私訊裡看）
+# 場地、每場紀錄、社團經費（超級管理員和團長在私訊或帳務群組裡看）
 # ══════════════════════════════════════════════════════════════════
 
 @dataclass
@@ -1535,15 +1594,10 @@ def _months_between(start: date, end: date) -> int:
 
 def _record_member_fee(cur, group_id: str, user_id: str, name: str, plan: str,
                        start: date, end: date) -> None:
-    """會員加入或續約時，按方案價格記一筆會費收入（期間用來按月分攤）。"""
+    """會員加入或續約時，按方案價格把會費記進社團經費。"""
     fee = _get_config_int(cur, group_id, PLAN_FEE_KEYS[plan], 0)
     if fee > 0:
-        cur.execute(
-            "INSERT INTO finance_entries (group_id, entry_date, kind, amount, note, "
-            "period_start, period_end, created_by) "
-            "VALUES (%s, %s, 'member_fee', %s, %s, %s, %s, %s)",
-            (group_id, today_tw(), fee, f"{plan} {name}", start, end, user_id),
-        )
+        _add_fund(cur, group_id, fee, "會費", f"{plan} {name}", user_id)
 
 
 def _member_session_values(cur, group_id: str, user_ids: list[str],
@@ -1615,53 +1669,140 @@ def _finalize_ledger(cur, group_id: str, chat: str | None = None) -> None:
     )
 
 
-def _latest_ledger_started_at(cur, group_id: str) -> int | None:
-    cur.execute("SELECT MAX(started_at) FROM event_ledger WHERE group_id=%s", (group_id,))
-    return cur.fetchone()[0]
-
-
-def update_latest_ledger(group_id: str, field_name: str, value: int) -> tuple[date, str] | None:
-    """改最近一場的用球數或場地費。回傳 (日期, 場地)。"""
-    assert field_name in ("balls", "court_fee")
-    with db_cursor(transaction=True) as cur:
-        _lock_group(cur, group_id)
-        started_at = _latest_ledger_started_at(cur, group_id)
-        if started_at is None:
-            return None
-        cur.execute(
-            f"UPDATE event_ledger SET {field_name}=%s WHERE group_id=%s AND started_at=%s "
-            "RETURNING event_date, venue",
-            (value, group_id, started_at),
-        )
-        return cur.fetchone()
-
-
-def set_ball_price(group_id: str, cents: int) -> None:
-    """球價只影響之後開的場次（每場開團時記下當時的球價）；最近一場還沒記用球的也一併更新。"""
-    with db_cursor(transaction=True) as cur:
-        _set_config(cur, group_id, "ball_price_cents", cents)
-        started_at = _latest_ledger_started_at(cur, group_id)
-        if started_at is not None:
-            cur.execute(
-                "UPDATE event_ledger SET ball_price_cents=%s WHERE group_id=%s "
-                "AND started_at=%s AND ball_price_cents = 0",
-                (cents, group_id, started_at),
-            )
-
-
 def set_plan_fee(group_id: str, plan: str, fee: int) -> None:
     with db_cursor() as cur:
         _set_config(cur, group_id, PLAN_FEE_KEYS[plan], fee)
 
 
-def add_finance_entry(group_id: str, kind: str, amount: int, note: str, user_id: str) -> None:
-    assert kind in ("income", "expense")
+# ── 社團經費 ──────────────────────────────────────────────────────
+ADJUST = "調整"  # 設定經費產生的調整，不算收入或支出
+
+
+def _add_fund(cur, group_id: str, amount: int, category: str, note: str = "",
+              user_id: str = "") -> int:
+    cur.execute(
+        "INSERT INTO fund_entries (group_id, entry_date, amount, category, note, created_by, "
+        "created_at) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (group_id, today_tw(), amount, category, note, user_id, now_ts()),
+    )
+    return cur.fetchone()[0]
+
+
+def _fund_balance(cur, group_id: str) -> int:
+    cur.execute("SELECT COALESCE(SUM(amount), 0) FROM fund_entries WHERE group_id=%s",
+                (group_id,))
+    return int(cur.fetchone()[0])
+
+
+def fund_balance(group_id: str) -> int:
+    with db_cursor() as cur:
+        return _fund_balance(cur, group_id)
+
+
+def add_fund_entry(group_id: str, amount: int, text: str, user_id: str) -> tuple[int, str, str]:
+    """手動記一筆。備註的第一個詞當項目（例如「補助」「買球」）。回傳 (編號, 項目, 備註)。"""
+    words = text.split(maxsplit=1)
+    category = words[0] if words else ("其他收入" if amount > 0 else "其他支出")
+    note = words[1] if len(words) > 1 else ""
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
+        return _add_fund(cur, group_id, amount, category, note, user_id), category, note
+
+
+def set_fund(group_id: str, target: int, user_id: str) -> int:
+    """把經費餘額設成 target（記一筆調整，不算收支）。回傳調整的差額。"""
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
+        diff = target - _fund_balance(cur, group_id)
+        if diff:
+            _add_fund(cur, group_id, diff, ADJUST, "設定經費", user_id)
+        return diff
+
+
+def delete_fund_entry(group_id: str, entry_id: int) -> tuple | None:
+    with db_cursor() as cur:
+        cur.execute("DELETE FROM fund_entries WHERE group_id=%s AND id=%s "
+                    "RETURNING entry_date, amount, category, note", (group_id, entry_id))
+        return cur.fetchone()
+
+
+def _charge_court_fee(cur, group_id: str, chat: str | None = None) -> None:
+    """活動結束：從社團經費扣掉該場地的場地費。"""
+    cur.execute("SELECT started_at, venue FROM events WHERE group_id=%s", (chat or group_id,))
+    row = cur.fetchone()
+    if not row or not row[1]:
+        return
+    venue = _get_venue(cur, group_id, row[1])
+    if venue and venue.court_fee > 0:
+        day = datetime.fromtimestamp(row[0], TW).date()
+        _add_fund(cur, group_id, -venue.court_fee, "場地費", f"{day:%m/%d} {venue.name}")
+
+
+def _fund_line(entry_id: int, day: date, amount: int, category: str, note: str) -> str:
+    sign = "+" if amount >= 0 else "−"
+    label = category + (f" {note}" if note else "")
+    return f"  #{entry_id} {day:%m/%d} {sign}{abs(amount):,} {label}"
+
+
+def build_fund_message(group_id: str, limit: int = 10) -> str:
+    with db_cursor() as cur:
+        balance = _fund_balance(cur, group_id)
+        cur.execute(
+            "SELECT id, entry_date, amount, category, note FROM fund_entries "
+            "WHERE group_id=%s ORDER BY id DESC LIMIT %s",
+            (group_id, limit),
+        )
+        rows = cur.fetchall()
+    lines = [f"💰 {_group_label(group_id)} 社團經費：{balance:,} 元"]
+    if rows:
+        lines += ["", f"最近 {len(rows)} 筆："] + [_fund_line(*r) for r in rows]
+        lines.append("（記錯了可以打「刪除紀錄 編號」）")
+    else:
+        lines.append("還沒有任何紀錄，先打「設定經費 目前金額」")
+    return "\n".join(lines)
+
+
+def build_fund_report(group_id: str, year: int | None = None, month: int | None = None) -> str:
+    """盈虧：期間內的收入、支出按項目加總（設定經費的調整不算）。"""
+    today = today_tw()
+    year = year or today.year
+    if month:
+        start = date(year, month, 1)
+        end, title = month_end(start), f"{year} 年 {month} 月"
+    else:
+        start, end, title = date(year, 1, 1), date(year, 12, 31), f"{year} 年"
     with db_cursor() as cur:
         cur.execute(
-            "INSERT INTO finance_entries (group_id, entry_date, kind, amount, note, created_by) "
-            "VALUES (%s, %s, %s, %s, %s, %s)",
-            (group_id, today_tw(), kind, amount, note, user_id),
+            "SELECT category, amount > 0, SUM(amount), COUNT(*) FROM fund_entries "
+            "WHERE group_id=%s AND category <> %s AND entry_date BETWEEN %s AND %s "
+            "GROUP BY category, amount > 0 ORDER BY ABS(SUM(amount)) DESC",
+            (group_id, ADJUST, start, end),
         )
+        sums = cur.fetchall()
+        cur.execute(
+            "SELECT EXTRACT(MONTH FROM entry_date)::int, SUM(amount) FROM fund_entries "
+            "WHERE group_id=%s AND category <> %s AND entry_date BETWEEN %s AND %s "
+            "GROUP BY 1 ORDER BY 1",
+            (group_id, ADJUST, start, end),
+        )
+        by_month = cur.fetchall()
+        balance = _fund_balance(cur, group_id)
+    income = [(c, int(a), n) for c, positive, a, n in sums if positive]
+    expense = [(c, -int(a), n) for c, positive, a, n in sums if not positive]
+    total_in, total_out = sum(a for _, a, _ in income), sum(a for _, a, _ in expense)
+
+    def item(c: str, a: int, n: int) -> str:
+        return f"  {c} {a:,}" + (f"（{n} 筆）" if n > 1 else "")
+
+    lines = [f"📊 {_group_label(group_id)} {title}盈虧", "", f"收入 {total_in:,}"]
+    lines += [item(*x) for x in income] or ["  （無）"]
+    lines += [f"支出 {total_out:,}"]
+    lines += [item(*x) for x in expense] or ["  （無）"]
+    lines += ["──────────", f"{'賺' if total_in >= total_out else '賠'} {_signed(total_in - total_out)}"]
+    if not month and len(by_month) > 1:
+        lines += ["", "每月"] + [f"  {m} 月 {_signed(int(a))}" for m, a in by_month]
+    lines += ["", f"目前社團經費 {balance:,} 元"]
+    return "\n".join(lines)
 
 
 @dataclass
@@ -1730,6 +1871,10 @@ def _signed(n: int | float) -> str:
     return f"+{n:,} ✅" if n >= 0 else f"{n:,} ❌"
 
 
+def _plain_signed(n: int) -> str:
+    return f"+{n:,}" if n >= 0 else f"{n:,}"
+
+
 _WEEKDAYS = "一二三四五六日"
 
 
@@ -1737,232 +1882,36 @@ def _fmt_day(d: date) -> str:
     return f"{d:%m/%d}（{_WEEKDAYS[d.weekday()]}）"
 
 
-def build_session_report(group_id: str) -> str:
-    with db_cursor() as cur:
-        started_at = _latest_ledger_started_at(cur, group_id)
-        if started_at is None:
-            return "還沒有任何場次的紀錄"
-        day = datetime.fromtimestamp(started_at, TW).date()
-        row = next(r for r in _ledger_rows(cur, group_id, day, day) if r.started_at == started_at)
-    title = f"📊 {_fmt_day(row.event_date)}{' ' + row.venue if row.venue else ''} 盈虧"
-    if not row.finalized:
-        title += "（進行中）"
-    lines = [title, "收入"]
-    if row.casual_units:
-        unit = round(row.casual_income / row.casual_units)
-        lines.append(f"  零打 {row.casual_units} 人次 × {unit} = {_money(row.casual_income)}")
-    else:
-        lines.append("  零打 0")
-    if row.member_count:
-        lines.append(f"  會費分攤（會員 {row.member_count} 人）{_money(row.member_share)}")
-    if row.subsidy_share:
-        lines.append(f"  補助分攤 {_money(row.subsidy_share)}")
-    lines.append("支出")
-    lines.append(f"  場地費 {_money(row.court_fee)}")
-    if row.balls is None:
-        lines.append("  用球：還沒記，請打「用球 顆數」")
-    else:
-        per_ball = row.ball_price_cents / 100
-        lines.append(f"  用球 {row.balls} 顆 × {per_ball:g} = {_money(row.ball_cost)}")
-    lines.append("──────────")
-    lines.append(f"本場 {_signed(row.net)}")
-    needed = row.cost - row.member_share - row.subsidy_share
-    if row.net < 0 and needed > 0:
-        price = round(row.casual_income / row.casual_units) if row.casual_units else None
-        tips = []
-        if price:
-            more = -(-(needed - row.casual_income) // price)
-            tips.append(f"再 {more} 位零打")
-            tips.append(f"零打單價調到 {-(-needed // row.casual_units)} 元")
-        lines.append("要打平：" + ("，或".join(tips) if tips else f"零打收入至少 {_money(needed)} 元"))
-    return "\n".join(lines)
-
-
-def _member_fee_income(cur, group_id: str, start: date, end: date) -> float:
-    """會費按會員期間平均攤到每個月，取落在 start～end 的部分。"""
-    cur.execute(
-        "SELECT amount, period_start, period_end FROM finance_entries "
-        "WHERE group_id=%s AND kind='member_fee' AND period_end >= %s AND period_start <= %s",
-        (group_id, start, end),
-    )
-    total = 0.0
-    for amount, p_start, p_end in cur.fetchall():
-        months = _months_between(p_start, p_end)
-        overlap_start = max(p_start.replace(day=1), start.replace(day=1))
-        overlap_end = min(p_end, end)
-        overlap = _months_between(overlap_start, overlap_end) if overlap_end >= overlap_start else 0
-        total += amount * overlap / months
-    return total
-
-
-def _other_entries(cur, group_id: str, start: date, end: date) -> tuple[int, int]:
-    cur.execute(
-        "SELECT kind, COALESCE(SUM(amount), 0) FROM finance_entries "
-        "WHERE group_id=%s AND kind IN ('income', 'expense') AND entry_date BETWEEN %s AND %s "
-        "GROUP BY kind",
-        (group_id, start, end),
-    )
-    sums = dict(cur.fetchall())
-    return int(sums.get("income", 0)), int(sums.get("expense", 0))
-
-
-def _break_even_lines(cur, group_id: str, rows: list[LedgerRow]) -> list[str]:
-    """依各場地的實際平均（人數、用球）算出零打至少要收多少才不會賠。"""
-    lines = []
-    by_venue: dict[str, list[LedgerRow]] = {}
-    for row in rows:
-        by_venue.setdefault(row.venue, []).append(row)
-    for name, venue_rows in by_venue.items():
-        label = name or "未指定場地"
-        n = len(venue_rows)
-        with_balls = [r for r in venue_rows if r.balls is not None]
-        avg_ball_cost = (sum(r.ball_cost for r in with_balls) / len(with_balls)) if with_balls else 0
-        avg_cost = sum(r.court_fee for r in venue_rows) / n + avg_ball_cost
-        avg_help = sum(r.subsidy_share + r.member_share for r in venue_rows) / n
-        avg_units = sum(r.casual_units for r in venue_rows) / n
-        avg_net = sum(r.net for r in venue_rows) / n
-        needed = avg_cost - avg_help
-        line = f"  {label}：{n} 場，平均每場 {_signed(avg_net)}"
-        if not with_balls:
-            line += "（還沒記用球，球錢未計）"
-        lines.append(line)
-        if needed <= 0:
-            lines.append("    → 會費和補助就夠支付成本")
-        elif avg_units > 0:
-            venue = _get_venue(cur, group_id, name) if name else None
-            current = venue.casual_price if venue and venue.casual_price is not None else None
-            min_price = math.ceil(needed / avg_units)
-            tip = f"    → 照平均 {avg_units:.1f} 人次零打，單價至少 {min_price} 元才打平"
-            if current is not None:
-                tip += f"（目前 {current} 元）"
-            lines.append(tip)
-        else:
-            lines.append(f"    → 每場還需要 {_money(needed)} 元的零打收入才打平")
-    return lines
-
-
-@dataclass
-class FinanceTotals:
-    rows: list[LedgerRow]
-    casual: int
-    member_fees: float
-    subsidy: int
-    other_income: int
-    court: int
-    balls: int
-    ball_cost: int
-    other_expense: int
-
-    @property
-    def recorded(self) -> list[LedgerRow]:
-        return [r for r in self.rows if r.balls is not None]
-
-    @property
-    def income(self) -> float:
-        return self.casual + self.member_fees + self.subsidy + self.other_income
-
-    @property
-    def expense(self) -> int:
-        return self.court + self.ball_cost + self.other_expense
-
-    @property
-    def net(self) -> float:
-        return self.income - self.expense
-
-
-def _finance_totals(cur, group_id: str, start: date, end: date) -> FinanceTotals:
-    rows = _ledger_rows(cur, group_id, start, end)
-    other_income, other_expense = _other_entries(cur, group_id, start, end)
-    return FinanceTotals(
-        rows=rows,
-        casual=sum(r.casual_income for r in rows),
-        member_fees=_member_fee_income(cur, group_id, start, end),
-        subsidy=sum(r.subsidy_share for r in rows),
-        other_income=other_income,
-        court=sum(r.court_fee for r in rows),
-        balls=sum(r.balls or 0 for r in rows),
-        ball_cost=sum(r.ball_cost for r in rows),
-        other_expense=other_expense,
-    )
-
-
-def build_finance_report(group_id: str, year: int | None = None, month: int | None = None) -> str:
-    today = today_tw()
-    if year is None:
-        year, month = today.year, today.month
-    if month:
-        start = date(year, month, 1)
-        end = month_end(start)
-        title = f"{year} 年 {month} 月"
-    else:
-        start, end = date(year, 1, 1), date(year, 12, 31)
-        title = f"{year} 年"
-    with db_cursor() as cur:
-        t = _finance_totals(cur, group_id, start, end)
-        break_even = _break_even_lines(cur, group_id, t.rows) if t.rows else []
-    rows, casual, member_fees, subsidy = t.rows, t.casual, t.member_fees, t.subsidy
-    other_income, court, balls, ball_cost = t.other_income, t.court, t.balls, t.ball_cost
-    other_expense, recorded, income, expense, net = (
-        t.other_expense, t.recorded, t.income, t.expense, t.net)
-
-    lines = [f"📊 {title}盈虧（{len(rows)} 場）", "", "收入"]
-    lines.append(f"  零打 {_money(casual)}")
-    lines.append(f"  會費 {_money(member_fees)}（依會員期間按月分攤）")
-    if subsidy:
-        lines.append(f"  補助 {_money(subsidy)}（每場分攤）")
-    if other_income:
-        lines.append(f"  其他收入 {_money(other_income)}")
-    lines.append(f"  合計 {_money(income)}")
-    lines.append("支出")
-    lines.append(f"  場地費 {_money(court)}")
-    ball_note = f"（{balls} 顆，平均每場 {balls / len(recorded):.1f} 顆）" if recorded else ""
-    lines.append(f"  球 {_money(ball_cost)}{ball_note}")
-    if other_expense:
-        lines.append(f"  其他支出 {_money(other_expense)}")
-    lines.append(f"  合計 {_money(expense)}")
-    lines.append("──────────")
-    avg = f"（平均每場 {_signed(net / len(rows))}）" if rows else ""
-    lines.append(f"盈虧 {_signed(net)}{avg}")
-    if rows:
-        lines.append(f"平均每場 {sum(r.headcount for r in rows) / len(rows):.1f} 人")
-    missing = len(rows) - len(recorded)
-    if missing:
-        lines.append(f"⚠️ 有 {missing} 場還沒記用球，球錢會少算")
-    if break_even:
-        lines += ["", "各場地"] + break_even
-    if rows and month:
-        lines += ["", "每場明細"]
-        for r in rows:
-            balls_text = f"球 {r.balls}" if r.balls is not None else "球 ?"
-            where = "" if r.chat_id in ("", group_id) else f"［{_group_label(r.chat_id)}］"
-            lines.append(f"  {r.event_date:%m/%d} {r.venue or '-'}{where} {r.headcount} 人 "
-                         f"{balls_text} {_signed(r.net)}")
-    elif rows:
-        lines += ["", "每月"]
-        for m in range(1, 13):
-            month_rows = [r for r in rows if r.event_date.month == m]
-            if month_rows:
-                lines.append(f"  {m} 月 {len(month_rows)} 場 場次盈虧 "
-                             f"{_signed(sum(r.net for r in month_rows))}")
-    return "\n".join(lines)
-
-
 def _known_groups() -> list[str]:
     with db_cursor() as cur:
         cur.execute(
             "SELECT group_id FROM users WHERE left(group_id, 8) <> 'private_' "
             "AND group_id NOT IN (SELECT group_id FROM group_links) "
+            "AND group_id NOT IN (SELECT group_id FROM config WHERE key='finance_club') "
             "GROUP BY group_id ORDER BY MAX(last_fetch) DESC"
         )
         return [r[0] for r in cur.fetchall()]
+
+
+def groups_for(user_id: str) -> list[str]:
+    """私訊裡可以管理的社團：超級管理員是全部，團長是自己帶的社團。"""
+    return _known_groups() if is_super_admin(user_id) else led_clubs(user_id)
 
 
 def managed_group(user_id: str, exclude: str | None = None) -> str | None:
     """私訊裡的盈虧指令要看哪個群組：手動選過的優先，否則用最近開團的群組。
 
     exclude：不要選這個群組（綁定臨時群組時，社團不能是它自己）。
+    團長只能管自己帶的社團。
     """
     private_id = "private_" + user_id
+    if not is_super_admin(user_id):
+        clubs = [g for g in led_clubs(user_id) if g != exclude]
+        with db_cursor() as cur:
+            chosen = _get_config_text(cur, private_id, "managed_group")
+        if chosen in clubs:
+            return chosen
+        return clubs[0] if clubs else None
     with db_cursor() as cur:
         chosen = _get_config_text(cur, private_id, "managed_group")
         if chosen and chosen != exclude:
@@ -1985,41 +1934,38 @@ def set_managed_group(user_id: str, group_id: str) -> None:
         _set_config(cur, "private_" + user_id, "managed_group", group_id)
 
 
-def build_finance_help() -> str:
-    return "\n".join([
-        "💰 盈虧指令（只在私訊有效，只有你能用）",
-        "",
-        "【記錄】",
-        "用球 8：記到最近一場",
-        "場地費 900：改最近一場的場地費",
-        "支出 200 買水／收入 500 贊助：其他收支",
-        "",
-        "【設定】",
-        "設定球價 900/12：一筒 900 元 12 顆",
-        "設定會費 年繳 7000（半年繳、季繳同樣）",
-        "設定場地 晴天 場地費1040 零打200 補助35000",
-        "設定場地 平價 場地費160 零打120 只收零打",
-        "  （可加 場次52＝補助一年攤幾場；會員免費／只收零打）",
-        "場地列表／刪除場地 名稱",
-        "管理群組：查看或切換要看的群組",
-        "",
-        "【群組設定】（改的是目前管理的群組）",
-        "狀態：場地列表與系統狀況",
-        "打場地名稱（例如「晴天」）：這個場地的設定、活動、收支、會員",
-        "設定報名人數上限 8／設定單價 60／設定單次上限 10",
-        "設定社團公告（換行輸入內容）／刪除社團公告",
+def build_finance_help(in_finance_group: bool = False) -> str:
+    where = "帳務群組" if in_finance_group else "私訊"
+    lines = [
+        f"💰 社團經費（{where}）",
         "",
         "【查看】",
-        "本場盈虧：最近一場",
-        "盈虧統計：本月；盈虧統計 2026：整年；盈虧統計 2026/12：指定月份",
-    ])
+        "經費：目前餘額與最近的紀錄",
+        "盈虧：今年賺賠；盈虧 2026/12：指定月份；盈虧 2025：整年",
+        "",
+        "【記帳】",
+        "設定經費 12000：把目前的經費設成這個金額",
+        "收入 35000 補助／支出 900 買球：第一個詞是項目",
+        "刪除紀錄 編號：刪掉記錯的一筆",
+        "（按「已繳」收到的錢、新增會員的會費會自動記入；活動結束自動扣場地費）",
+        "",
+        "【設定】",
+        "設定會費 年繳 7000（半年繳、季繳同樣）",
+        "設定場地 晴天 場地費1040 零打200",
+        "設定場地 平價 場地費160 零打120 只收零打",
+        "場地列表／刪除場地 名稱",
+        "狀態；打場地名稱看詳細",
+        "設定報名人數上限 8／設定單價 60／設定單次上限 10",
+        "設定社團公告（換行輸入內容）／刪除社團公告",
+    ]
+    if not in_finance_group:
+        lines.append("管理群組：查看或切換要管理的社團")
+    return "\n".join(lines)
 
 
 def _venue_line(v: Venue) -> str:
     parts = [f"場地費 {v.court_fee}"]
     parts.append(f"零打 {v.casual_price}" if v.casual_price is not None else "零打 用群組單價")
-    if v.subsidy_yearly:
-        parts.append(f"補助 {v.subsidy_yearly}／年（{v.sessions_per_year} 場，每場 {v.subsidy_share}）")
     parts.append("會員免費" if v.members_included else "只收零打")
     return f"  {v.name}：" + "、".join(parts)
 
@@ -2035,17 +1981,28 @@ def get_balance(user_id: str, group_id: str) -> tuple[int, int]:
     return (row[0] or 0, row[1] or 0) if row else (0, 0)
 
 
-def mark_paid(user_id: str, group_id: str) -> None:
-    with db_cursor() as cur:
+def mark_paid(user_id: str, group_id: str, by: str = "") -> int:
+    """清掉帳目，收到的錢記進社團經費（零打）。回傳收到的金額。"""
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
+        cur.execute(
+            "SELECT amount, name FROM users WHERE user_id=%s AND group_id=%s FOR UPDATE",
+            (user_id, group_id),
+        )
+        row = cur.fetchone()
         cur.execute(
             "UPDATE users SET count=0, amount=0 WHERE user_id=%s AND group_id=%s",
             (user_id, group_id),
         )
+        paid = row[0] if row and row[0] else 0
+        if paid > 0:
+            _add_fund(cur, group_id, paid, "零打", row[1] or "", by)
+        return paid
 
 
 _GROUP_TABLES = ("users", "signups", "waitlist", "events", "config", "yearly_members",
                  "members", "group_admins", "announcements", "attendance", "venues",
-                 "event_ledger", "finance_entries")
+                 "event_ledger", "finance_entries", "fund_entries")
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -2468,15 +2425,13 @@ def build_venue_detail(group_id: str, name: str) -> str:
         venue = _get_venue(cur, group_id, name) if name else None
         price = _get_config_int(cur, group_id, "price", DEFAULT_PRICE)
         limit = _get_config_int(cur, group_id, "signup_limit", DEFAULT_SIGNUP_LIMIT)
-        max_n = _get_config_int(cur, "default", "max_per_action", DEFAULT_MAX_PER_ACTION)
-        ball_cents = _get_config_int(cur, group_id, "ball_price_cents", 0)
+        max_n = _max_per_action(cur, group_id)
         fees = {plan: _get_config_int(cur, group_id, key, 0) for plan, key in PLAN_FEE_KEYS.items()}
         events = _status_events(cur, group_id)
         month_rows = [r for r in _ledger_rows(cur, group_id, today.replace(day=1), month_end(today))
                       if r.venue == name]
         year_rows = [r for r in _ledger_rows(cur, group_id, date(today.year, 1, 1), today)
                      if r.venue == name]
-        break_even = _break_even_lines(cur, group_id, month_rows) if month_rows else []
         cur.execute(
             "SELECT started_at, event_date FROM event_ledger WHERE group_id=%s AND venue=%s "
             "ORDER BY started_at DESC LIMIT 1",
@@ -2488,7 +2443,7 @@ def build_venue_detail(group_id: str, name: str) -> str:
             # 用 _ledger_rows 取，進行中的場次才會是即時人數
             row = next(r for r in _ledger_rows(cur, group_id, latest[1], latest[1])
                        if r.started_at == latest[0])
-            last_session = (row.event_date, row.headcount, row.balls)
+            last_session = (row.event_date, row.headcount)
         cur.execute(
             """
             SELECT m.user_id, COALESCE(NULLIF(u.name, ''), m.name), m.plan, m.end_date, m.auto_join
@@ -2516,8 +2471,7 @@ def build_venue_detail(group_id: str, name: str) -> str:
         lines.append(_venue_line(venue).replace(f"  {venue.name}：", "  "))
     else:
         lines.append(f"  零打 {price}（群組單價）、會員免費")
-    lines.append(f"  人數上限 {limit}｜單次最多 +{max_n}｜球價 "
-                 f"{f'{ball_cents / 100:g}／顆' if ball_cents else '未設定'}")
+    lines.append(f"  人數上限 {limit}｜單次最多 +{max_n}")
     if members_free:
         fee_text = "、".join(f"{plan} {fee:,}" for plan, fee in fees.items() if fee) or "未設定"
         lines.append(f"  會費 {fee_text}")
@@ -2540,23 +2494,16 @@ def build_venue_detail(group_id: str, name: str) -> str:
         others = "、".join(f"「{_venue_label(e['venue'])}」" for e in events)
         lines.append(f"  目前進行中的是{others}" if others else "  目前沒有進行中的活動")
 
-    lines += ["", "💰 收支"]
+    lines += ["", "📅 場次"]
     for label, rows in (("本月", month_rows), ("今年", year_rows)):
         if rows:
-            with_balls = [r for r in rows if r.balls is not None]
-            avg_balls = (f"{sum(r.balls for r in with_balls) / len(with_balls):.1f} 顆"
-                         if with_balls else "未記錄")
-            lines.append(f"  {label} {len(rows)} 場｜平均 {sum(r.headcount for r in rows) / len(rows):.1f} 人"
-                         f"｜平均用球 {avg_balls}｜場次盈虧 {_signed(sum(r.net for r in rows))}")
+            lines.append(f"  {label} {len(rows)} 場｜平均 "
+                         f"{sum(r.headcount for r in rows) / len(rows):.1f} 人")
         else:
             lines.append(f"  {label}還沒有場次")
-    for line in break_even:
-        if line.startswith("    →"):
-            lines.append("  " + line.strip())
     if last_session:
-        day, headcount, balls = last_session
-        balls_text = f"用球 {balls} 顆" if balls is not None else "⚠️ 還沒記用球（私訊打「用球 顆數」）"
-        lines.append(f"  最近一場 {_fmt_day(day)}：{headcount} 人｜{balls_text}")
+        day, headcount = last_session
+        lines.append(f"  最近一場 {_fmt_day(day)}：{headcount} 人")
     lines.append(f"  群組欠款 {_money(debt_total)} 元（{debtors} 人）")
 
     if members_free:
@@ -2585,8 +2532,9 @@ def build_venue_detail(group_id: str, name: str) -> str:
     return "\n".join(lines)
 
 
-def build_help_message(is_admin: bool, is_super: bool) -> str:
-    max_n = get_max_per_action()
+def build_help_message(is_admin: bool, is_super: bool, is_boss: bool = False,
+                       group_id: str = "default") -> str:
+    max_n = get_max_per_action(group_id)
     lines = [
         "📋 記帳機器人指令：",
         "",
@@ -2623,15 +2571,24 @@ def build_help_message(is_admin: bool, is_super: bool) -> str:
             "設定社團公告（換行輸入內容）：設定公告，新成員加入時會自動顯示",
             "刪除社團公告：清除公告",
         ]
+    if is_boss or is_super:
+        lines += [
+            "",
+            "【團長指令】",
+            "狀態：場地列表與系統狀況；打場地名稱看該場地詳細",
+            "設定團長 @人：交接團長（自己就會卸任）",
+            "綁定社團：讓臨時群組共用社團（在臨時群組裡打）",
+            "解除綁定：臨時群組不再共用社團資料",
+            "設定帳務群組：在你們的帳務群組裡打",
+            "記帳：私訊機器人或在帳務群組打「幫助」",
+        ]
     if is_super:
         lines += [
             "",
             "【超級管理員指令】",
             "全部帳單：查看所有群組的欠款",
             "退出群組：清除資料並退出（需確認）",
-            "狀態：場地列表與系統狀況；打場地名稱看該場地詳細",
-            "綁定社團：讓臨時群組共用目前管理的社團（在臨時群組裡打）",
-            "解除綁定：臨時群組不再共用社團資料",
+            "取消團長：讓社團沒有團長",
         ]
     return "\n".join(lines)
 
@@ -3038,14 +2995,14 @@ def _execute_confirmed(command: str, group_id: str, reply_token: str, source_typ
             line_bot_api.leave_room(chat_id)
 
 
-_BALL_PRICE_RE = re.compile(r"^設定球價\s*(\d+(?:\.\d+)?)(?:\s*/\s*(\d+))?$")
 _ENTRY_RE = re.compile(r"^(支出|收入)\s*(\d+)\s*(.*)$")
-_REPORT_RE = re.compile(r"^盈虧統計(?:\s*(20\d\d)(?:\s*[/年-]\s*(\d{1,2})\s*月?)?)?$")
+_REPORT_RE = re.compile(r"^(?:今年)?盈虧(?:統計)?(?:\s*(20\d\d)(?:\s*[/年-]\s*(\d{1,2})\s*月?)?)?$")
+_REMOVED_FINANCE = ("用球", "設定球價", "本場盈虧", "場地費 ")
 
 
-def set_max_per_action(n: int) -> None:
+def set_max_per_action(group_id: str, n: int) -> None:
     with db_cursor() as cur:
-        _set_config(cur, "default", "max_per_action", n)
+        _set_config(cur, group_id, "max_per_action", n)
 
 
 def _handle_private_settings(text: str, raw: str, group_id: str, user_id: str,
@@ -3079,7 +3036,7 @@ def _handle_private_settings(text: str, raw: str, group_id: str, user_id: str,
         if value is None or value <= 0:
             reply(reply_token, "❌ 格式：設定單次上限 10")
             return True
-        set_max_per_action(value)
+        set_max_per_action(group_id, value)
         reply(reply_token, f"✅ 單次最多 +{value}")
         return True
     if text.startswith("設定社團公告"):
@@ -3098,81 +3055,104 @@ def _handle_private_settings(text: str, raw: str, group_id: str, user_id: str,
     return False
 
 
-def _handle_finance_command(text: str, user_id: str, reply_token: str, raw: str = "") -> bool:
-    """私訊裡的盈虧與設定指令（只有超級管理員）。有處理就回傳 True。"""
-    group_for_venue = managed_group(user_id)
-    if group_for_venue:
-        venue_name = find_venue_name(group_for_venue, text)
-        if venue_name is not None:
-            reply(reply_token, build_venue_detail(group_for_venue, venue_name))
-            return True
-    if text in ("幫助", "help", "盈虧", "盈虧指令"):
-        reply(reply_token, build_finance_help())
-        return True
-
-    if text.startswith("管理群組"):
-        groups = _known_groups()
+def _handle_finance_command(text: str, user_id: str, reply_token: str, raw: str = "",
+                            group_id: str | None = None, can_write: bool = True) -> bool:
+    """社團經費與設定指令。group_id 為 None 是私訊（看目前管理的社團），
+    否則是帳務群組。有處理就回傳 True。"""
+    private = group_id is None
+    if private and text.startswith("管理群組"):
+        groups = groups_for(user_id)
         arg = text[len("管理群組"):].strip()
         if arg.isdigit() and 1 <= int(arg) <= len(groups):
             set_managed_group(user_id, groups[int(arg) - 1])
-            reply(reply_token, f"✅ 之後的盈虧指令都看「{_group_label(groups[int(arg) - 1])}」")
+            reply(reply_token, f"✅ 之後私訊的指令都是管理「{_group_label(groups[int(arg) - 1])}」")
             return True
         current = managed_group(user_id)
-        lines = ["要看哪個群組？打「管理群組 編號」切換："]
+        lines = ["要管理哪個社團？打「管理群組 編號」切換："]
         for i, gid in enumerate(groups, 1):
             mark = "（目前）" if gid == current else ""
             lines.append(f"  {i}. {_group_label(gid)}{mark}")
         reply(reply_token, "\n".join(lines) if groups else "目前沒有任何群組的資料")
         return True
+    if private:
+        group_id = managed_group(user_id)
+    if text in ("幫助", "help", "盈虧指令", "經費指令"):
+        reply(reply_token, build_finance_help(not private))
+        return True
+    if text.startswith(_REMOVED_FINANCE) or text == "場地費":
+        reply(reply_token, "這個指令已經拿掉了。現在記帳用「收入／支出」，看帳用「經費」「盈虧」")
+        return True
+    if group_id:
+        venue_name = find_venue_name(group_id, text)
+        if venue_name is not None:
+            reply(reply_token, build_venue_detail(group_id, venue_name))
+            return True
 
-    finance_prefixes = ("用球", "場地費", "支出", "收入", "設定球價", "設定會費", "設定場地",
-                        "場地列表", "刪除場地", "本場盈虧", "盈虧統計", "狀態", "設定報名人數上限",
-                        "設定單價", "設定單次上限", "設定社團公告", "刪除社團公告")
-    if not text.startswith(finance_prefixes):
+    view_commands = ("經費", "盈虧", "今年盈虧", "狀態", "場地列表")
+    write_prefixes = ("支出", "收入", "設定經費", "刪除紀錄", "設定會費", "設定場地", "刪除場地",
+                      "設定報名人數上限", "設定單價", "設定單次上限", "設定社團公告",
+                      "刪除社團公告")
+    is_report = _REPORT_RE.match(text) is not None
+    if text not in view_commands and not is_report and not text.startswith(write_prefixes):
         return False
-    group_id = managed_group(user_id)
     if group_id is None:
         reply(reply_token, "還沒有任何群組的資料，先在群組裡開一次團吧")
+        return True
+    if text.startswith(write_prefixes) and not can_write:
+        reply(reply_token, "⚠️ 只有團長和管理員可以記帳或改設定")
+        return True
+
+    if text == "經費":
+        reply(reply_token, build_fund_message(group_id))
+        return True
+    if is_report:
+        match = _REPORT_RE.match(text)
+        year = int(match.group(1)) if match.group(1) else None
+        month = int(match.group(2)) if match.group(2) else None
+        if month is not None and not 1 <= month <= 12:
+            reply(reply_token, "❌ 月份要在 1～12 之間")
+            return True
+        reply(reply_token, build_fund_report(group_id, year, month))
         return True
     if _handle_private_settings(text, raw or text, group_id, user_id, reply_token):
         return True
 
-    if text.startswith("用球") or (text.startswith("場地費") and not text.startswith("場地費用")):
-        field_name = "balls" if text.startswith("用球") else "court_fee"
-        value = _parse_int_arg(text)
-        if value is None or value < 0:
-            example = "用球 8" if field_name == "balls" else "場地費 900"
-            reply(reply_token, f"❌ 格式：{example}")
+    if text.startswith("設定經費"):
+        value = _parse_int_arg(text.replace("-", " -"))
+        if value is None:
+            reply(reply_token, "❌ 格式：設定經費 12000（目前社團手上的錢）")
             return True
-        updated = update_latest_ledger(group_id, field_name, value)
-        if updated is None:
-            reply(reply_token, "還沒有任何場次可以記錄")
-            return True
-        reply(reply_token, build_session_report(group_id))
+        diff = set_fund(group_id, value, user_id)
+        reply(reply_token, f"✅ 社團經費設為 {value:,} 元"
+                           + (f"（調整 {_plain_signed(diff)}，不算收支）" if diff else ""))
         return True
 
     match = _ENTRY_RE.match(text)
     if match:
-        kind = "expense" if match.group(1) == "支出" else "income"
-        note = match.group(3).strip()
-        add_finance_entry(group_id, kind, int(match.group(2)), note, user_id)
-        reply(reply_token, f"✅ 已記一筆{match.group(1)} {int(match.group(2)):,} 元"
-                           f"{'（' + note + '）' if note else ''}")
+        amount = int(match.group(2))
+        if amount <= 0:
+            reply(reply_token, "❌ 金額要大於 0")
+            return True
+        sign = -1 if match.group(1) == "支出" else 1
+        entry_id, category, note = add_fund_entry(group_id, sign * amount, match.group(3).strip(),
+                                                  user_id)
+        reply(reply_token, f"✅ #{entry_id} {match.group(1)} {amount:,} 元（{category}"
+                           f"{' ' + note if note else ''}）\n"
+                           f"💰 社團經費：{fund_balance(group_id):,} 元")
+        return True
+    if text.startswith(("支出", "收入")):
+        reply(reply_token, "❌ 格式：收入 35000 補助／支出 900 買球")
         return True
 
-    if text.startswith("設定球價"):
-        match = _BALL_PRICE_RE.match(text)
-        if not match:
-            reply(reply_token, "❌ 格式：設定球價 900/12（一筒價格/顆數）或 設定球價 75（每顆）")
+    if text.startswith("刪除紀錄"):
+        arg = text[len("刪除紀錄"):].strip().lstrip("#")
+        deleted = delete_fund_entry(group_id, int(arg)) if arg.isdigit() else None
+        if deleted is None:
+            reply(reply_token, "找不到這筆紀錄，先打「經費」看編號")
             return True
-        total = float(match.group(1))
-        count = int(match.group(2) or 1)
-        if count <= 0:
-            reply(reply_token, "❌ 顆數要大於 0")
-            return True
-        cents = round(total * 100 / count)
-        set_ball_price(group_id, cents)
-        reply(reply_token, f"✅ 球價每顆 {cents / 100:g} 元（之後開的場次適用）")
+        day, amount, category, note = deleted
+        reply(reply_token, f"✅ 已刪除 {day:%m/%d} {_plain_signed(amount)} {category}"
+                           f"{' ' + note if note else ''}\n💰 社團經費：{fund_balance(group_id):,} 元")
         return True
 
     if text.startswith("設定會費"):
@@ -3182,13 +3162,13 @@ def _handle_finance_command(text: str, user_id: str, reply_token: str, raw: str 
             reply(reply_token, "❌ 格式：設定會費 年繳 7000（方案：年繳、半年繳、季繳）")
             return True
         set_plan_fee(group_id, plan, int(parts[2]))
-        reply(reply_token, f"✅ {plan}會費 {int(parts[2]):,} 元（之後加入或續約時自動記收入）")
+        reply(reply_token, f"✅ {plan}會費 {int(parts[2]):,} 元（之後新增或續約會員時自動記入經費）")
         return True
 
     if text.startswith("設定場地"):
         parts = text.split()
         if len(parts) < 2:
-            reply(reply_token, "❌ 格式：設定場地 晴天 場地費1040 零打200 補助35000")
+            reply(reply_token, "❌ 格式：設定場地 晴天 場地費1040 零打200")
             return True
         name, rest = parts[1], " ".join(parts[2:])
 
@@ -3198,10 +3178,9 @@ def _handle_finance_command(text: str, user_id: str, reply_token: str, raw: str 
 
         members_included = (False if "只收零打" in rest else True if "會員免費" in rest else None)
         venue = save_venue(group_id, name, court_fee=num("場地費"), casual_price=num("零打"),
-                           subsidy_yearly=num("補助"), sessions_per_year=num("場次"),
                            members_included=members_included)
         reply(reply_token, "✅ 場地已設定\n" + _venue_line(venue)
-              + f"\n開團時打「打球+1 {name}」就會用這個場地")
+              + f"\n開團時打「打球+1 {name}」就會用這個場地；活動結束會從經費扣場地費")
         return True
 
     if text == "場地列表":
@@ -3222,21 +3201,25 @@ def _handle_finance_command(text: str, user_id: str, reply_token: str, raw: str 
             message += "\n📍 這是上次開團用的場地，下次開團記得寫上場地名稱，例如「打球+1 場地名稱」"
         reply(reply_token, message)
         return True
-
-    if text == "本場盈虧":
-        reply(reply_token, build_session_report(group_id))
-        return True
-
-    match = _REPORT_RE.match(text)
-    if match:
-        year = int(match.group(1)) if match.group(1) else None
-        month = int(match.group(2)) if match.group(2) else None
-        if month is not None and not 1 <= month <= 12:
-            reply(reply_token, "❌ 月份要在 1～12 之間")
-            return True
-        reply(reply_token, build_finance_report(group_id, year, month))
-        return True
     return False
+
+
+# ── 帳務群組 ─────────────────────────────────────────────────────
+def finance_club_of(chat_id: str) -> str | None:
+    """這個群組是哪個社團的帳務群組。"""
+    with db_cursor() as cur:
+        return _get_config_text(cur, chat_id, "finance_club")
+
+
+def set_finance_group(chat_id: str, club_id: str) -> None:
+    with db_cursor() as cur:
+        _set_config(cur, chat_id, "finance_club", club_id)
+
+
+def remove_finance_group(chat_id: str) -> bool:
+    with db_cursor() as cur:
+        cur.execute("DELETE FROM config WHERE group_id=%s AND key='finance_club'", (chat_id,))
+        return cur.rowcount > 0
 
 
 def _handle_message(event) -> None:
@@ -3250,6 +3233,7 @@ def _handle_message(event) -> None:
 
     is_admin = is_group_admin(user_id, group_id)
     is_super = is_super_admin(user_id)
+    is_boss = is_owner(user_id, group_id)  # 超級管理員或這個社團的團長
 
     # 管理員 @人 +N / -N（要在移除 @ 之前判斷）
     if is_admin and in_group and handle_admin_mention_delta(event, group_id, reply_token):
@@ -3271,14 +3255,36 @@ def _handle_message(event) -> None:
                 _execute_confirmed(command, group_id, reply_token, source_type, chat_id)
         return
 
-    # ── 私訊盈虧（只有超級管理員）──────────────────────────────
-    if source_type == "user" and is_super and _handle_finance_command(
+    # ── 私訊記帳（超級管理員和團長）──────────────────────────────
+    if source_type == "user" and (is_super or led_clubs(user_id)) and _handle_finance_command(
             text, user_id, reply_token, event.message.text):
+        return
+
+    # ── 帳務群組：群組裡的人都能看，團長和管理員才能記帳 ────────────
+    fin_club = finance_club_of(chat_id) if in_group else None
+    if fin_club:
+        if text == "取消帳務群組":
+            if is_owner(user_id, fin_club):
+                remove_finance_group(chat_id)
+                reply(reply_token, "✅ 這個群組不再是帳務群組")
+            return
+        if _handle_finance_command(text, user_id, reply_token, event.message.text,
+                                   group_id=fin_club,
+                                   can_write=is_group_admin(user_id, fin_club)):
+            return
+    if text == "設定帳務群組" and in_group and (is_super or led_clubs(user_id)):
+        club = managed_group(user_id, exclude=chat_id)
+        if linked or club is None:
+            reply(reply_token, "⚠️ 這個群組不能當帳務群組（請用一個新開的群組）")
+            return
+        set_finance_group(chat_id, club)
+        reply(reply_token, f"✅ 這個群組是「{_group_label(club)}」的帳務群組\n"
+                           "打「經費」看餘額、「盈虧」看今年賺賠、「幫助」看所有指令")
         return
 
     # ── 所有人 ─────────────────────────────────────────────────
     if text in ("幫助", "help"):
-        reply(reply_token, build_help_message(is_admin, is_super))
+        reply(reply_token, build_help_message(is_admin, is_super, is_boss, group_id))
         return
 
     if text == "查帳":
@@ -3342,14 +3348,37 @@ def _handle_message(event) -> None:
         lines = ["👑 管理員名單："]
         if ADMIN_ID:
             lines.append(f"  {fmt_name(get_user_name(ADMIN_ID, group_id))}（超級管理員）")
+        leader = get_leader(group_id)
+        if leader and leader != ADMIN_ID:
+            lines.append(f"  {fmt_name(get_user_name(leader, group_id))}（團長）")
         for uid, name in get_group_admins(group_id):
-            if uid != ADMIN_ID:
+            if uid not in (ADMIN_ID, leader):
                 lines.append(f"  {fmt_name(name or uid[-4:])}")
         reply(reply_token, "\n".join(lines))
         return
 
-    # ── 超級管理員 ───────────────────────────────────────────────
-    if is_super:
+    # ── 團長交接（超級管理員或現任團長）────────────────────────────
+    if text.startswith("設定團長") and in_group:
+        if not is_boss:
+            return
+        targets = collect_targets(event, "設定團長", text, user_id, user_name, group_id)
+        if len(targets) != 1:
+            reply(reply_token, "❌ 請使用「設定團長 @人」，一次只能指定一位")
+            return
+        uid, name = targets[0]
+        previous = set_leader(group_id, uid)
+        if previous and previous != uid:
+            reply(reply_token, f"✅ 團長已交接給 {fmt_name(name)}"
+                               f"（{fmt_name(get_user_name(previous, group_id))} 卸任）")
+        else:
+            reply(reply_token, f"✅ {fmt_name(name)} 是「{_group_label(group_id)}」的團長")
+        return
+    if text == "取消團長" and in_group and is_super:
+        reply(reply_token, "✅ 已取消團長" if remove_leader(group_id) else "這個社團目前沒有團長")
+        return
+
+    # ── 超級管理員或團長 ─────────────────────────────────────────
+    if is_boss:
         if text == "狀態":
             reply(reply_token, build_status_message(group_id))
             return
@@ -3357,6 +3386,31 @@ def _handle_message(event) -> None:
         if venue_name is not None:
             reply(reply_token, build_venue_detail(group_id, venue_name))
             return
+        if text == "解除綁定" and in_group:
+            if linked and unlink_group(chat_id):
+                reply(reply_token, f"✅ 已解除綁定，這個群組之後不再共用「{_group_label(group_id)}」的資料")
+            else:
+                reply(reply_token, "這個群組沒有綁定任何社團")
+            return
+
+    # 綁定臨時群組：超級管理員，或任何社團的團長（綁到自己帶的社團）
+    if text == "綁定社團" and in_group and (is_super or led_clubs(user_id)):
+        club = managed_group(user_id, exclude=chat_id)
+        status = link_group(chat_id, club, user_id) if club else "self"
+        messages = {
+            "ok": f"✅ 這個群組已綁定到「{_group_label(club or '')}」\n"
+                  "場地、設定、帳目、會員、出席和經費都共用；這裡開團不會自動列入會員。",
+            "self": "找不到可以綁定的社團（這個群組本身就是社團，或還沒有其他社團）",
+            "has_data": "⚠️ 這個群組已經有自己的帳目或紀錄，不能綁定到其他社團。"
+                        "綁定只適用於新開的臨時群組。",
+            "active": "⚠️ 這個群組還有進行中的活動，請先打「活動結束」再綁定",
+            "is_club": "⚠️ 這個群組已經是其他臨時群組綁定的社團，不能再綁到別的社團",
+        }
+        reply(reply_token, messages[status])
+        return
+
+    # ── 超級管理員 ───────────────────────────────────────────────
+    if is_super:
         if text == "全部帳單":
             reply(reply_token, build_all_bills())
             return
@@ -3366,26 +3420,6 @@ def _handle_message(event) -> None:
                 prompt = ("⚠️ 確定要讓機器人離開這個臨時群組嗎？會解除綁定，"
                           f"「{_group_label(group_id)}」的帳目與紀錄都會保留。")
             reply(reply_token, request_confirmation(chat_id, user_id, text, prompt=prompt))
-            return
-        if text == "綁定社團" and in_group:
-            club = managed_group(user_id, exclude=chat_id)
-            status = link_group(chat_id, club, user_id) if club else "self"
-            messages = {
-                "ok": f"✅ 這個群組已綁定到「{_group_label(club or '')}」\n"
-                      "場地、設定、帳目、會員、出席和盈虧都共用；這裡開團不會自動列入會員。",
-                "self": "找不到可以綁定的社團（這個群組本身就是社團，或還沒有其他社團）",
-                "has_data": "⚠️ 這個群組已經有自己的帳目或紀錄，不能綁定到其他社團。"
-                            "綁定只適用於新開的臨時群組。",
-                "active": "⚠️ 這個群組還有進行中的活動，請先打「活動結束」再綁定",
-                "is_club": "⚠️ 這個群組已經是其他臨時群組綁定的社團，不能再綁到別的社團",
-            }
-            reply(reply_token, messages[status])
-            return
-        if text == "解除綁定" and in_group:
-            if linked and unlink_group(chat_id):
-                reply(reply_token, f"✅ 已解除綁定，這個群組之後不再共用「{_group_label(group_id)}」的資料")
-            else:
-                reply(reply_token, "這個群組沒有綁定任何社團")
             return
 
     # ── 群組管理員 ───────────────────────────────────────────────
@@ -3413,7 +3447,7 @@ def _handle_message(event) -> None:
         if n <= 0:
             reply(reply_token, "❌ 請輸入有效整數（如 +、+5）")
             return
-        max_n = get_max_per_action()
+        max_n = get_max_per_action(group_id)
         if n > max_n:
             reply(reply_token, f"⚠️ 單次最多 +{max_n} 次")
             return
@@ -3451,7 +3485,7 @@ def _open_and_reply(group_id: str, user_id: str, user_name: str, venue_name: str
             reply(reply_token, request_confirmation(
                 group_id, user_id, "結束並開團", payload=venue_name or "",
                 prompt=f"⚠️ 上一場（{_fmt_day(opened)}開團）還沒結束。\n"
-                       "回覆「確認」會先結算上一場（記出席與盈虧），再開新的一場。"))
+                       "回覆「確認」會先結算上一場（記出席、扣場地費），再開新的一場。"))
         else:
             reply(reply_token, "⚠️ 上一場還沒結束，請管理員打「活動結束」後再開團")
         return
@@ -3529,10 +3563,10 @@ def _handle_admin_command(event, text: str, user_id: str, user_name: str, group_
         if not targets:
             reply(reply_token, "❌ 請使用「已繳 @人」格式（可一次 @多人，自己用「我」）")
             return True
-        for uid, _ in targets:
-            mark_paid(uid, group_id)
+        received = sum(mark_paid(uid, group_id, user_id) for uid, _ in targets)
         names = ", ".join(fmt_name(n) for _, n in targets)
-        reply(reply_token, f"✅ 已清除 {names} 的帳目（目前 0 次）")
+        extra = f"\n💰 收到 {received:,} 元，已記入社團經費" if received else ""
+        reply(reply_token, f"✅ 已清除 {names} 的帳目（目前 0 次）{extra}")
         return True
 
     for plan in ("半年繳", "季繳", "年繳"):

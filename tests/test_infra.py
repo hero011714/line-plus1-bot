@@ -22,7 +22,7 @@ def test_duplicate_event_processed_once(say):
 
 def test_leading_whitespace_with_mentions(say):
     say("U_A", "打球+1")
-    assert say("U_SUPER", "  已繳", mentions=["U_A"]) == "✅ 已清除 Alice 的帳目（目前 0 次）"
+    assert say("U_SUPER", "  已繳", mentions=["U_A"]).startswith("✅ 已清除 Alice 的帳目（目前 0 次）")
 
 
 def test_unknown_names_not_refetched_every_time(say, line):

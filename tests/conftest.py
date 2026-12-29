@@ -42,7 +42,7 @@ def mark_regulars(user_ids, *groups):
                 )
 TABLES = ("users", "config", "signups", "events", "yearly_members", "group_admins",
           "members", "waitlist", "processed_events", "announcements", "attendance",
-          "venues", "event_ledger", "finance_entries", "group_links")
+          "venues", "event_ledger", "finance_entries", "fund_entries", "group_links")
 
 
 def pytest_collection_modifyitems(config, items):

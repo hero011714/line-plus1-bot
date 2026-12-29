@@ -1,13 +1,12 @@
-"""盈虧：場地、用球、會費、補助分攤、私訊報表。"""
+"""社團經費：已繳、會費自動入帳，活動結束扣場地費，收入支出、盈虧、帳務群組。"""
 import main
 from tests.conftest import GROUP
 from tests.helpers import balance
 
 
 def setup_finance(dm):
-    assert dm("U_SUPER", "設定球價 900/12") == "✅ 球價每顆 75 元（之後開的場次適用）"
-    assert "晴天：場地費 1040、零打 200、補助 35000／年（52 場，每場 673）、會員免費" in dm(
-        "U_SUPER", "設定場地 晴天 場地費1040 零打200 補助35000")
+    assert "晴天：場地費 1040、零打 200、會員免費" in dm(
+        "U_SUPER", "設定場地 晴天 場地費1040 零打200")
     assert "平價：場地費 160、零打 120、只收零打" in dm(
         "U_SUPER", "設定場地 平價 場地費160 零打120 只收零打")
     assert dm("U_SUPER", "設定會費 年繳 7000").startswith("✅ 年繳會費 7,000 元")
@@ -38,124 +37,171 @@ def test_unknown_venue(say, dm):
     assert not main.is_event_active(GROUP)
 
 
-def test_session_report(say, dm, clock):
+def test_fund_auto_entries(say, dm, clock):
     say("U_C", "打球+1")
     say("U_SUPER", "活動結束")
     clock.advance(minutes=5)
     setup_finance(dm)
-    say("U_SUPER", "年繳加入", mentions=["U_A"])
+    assert dm("U_SUPER", "設定經費 10000") == "✅ 社團經費設為 10,000 元（調整 +10,000，不算收支）"
+    say("U_SUPER", "年繳加入", mentions=["U_A"])  # 會費 +7000
+    assert main.fund_balance(GROUP) == 17000
     say("U_B", "打球+1 晴天")
     say("U_C", "+1")
-    report = dm("U_SUPER", "用球 8")
-    assert report == (
-        "📊 03/10（二） 晴天 盈虧（進行中）\n"
-        "收入\n"
-        "  零打 2 人次 × 200 = 400\n"
-        "  會費分攤（會員 1 人）135\n"
-        "  補助分攤 673\n"
-        "支出\n"
-        "  場地費 1,040\n"
-        "  用球 8 顆 × 75 = 600\n"
-        "──────────\n"
-        "本場 -432 ❌\n"
-        "要打平：再 3 位零打，或零打單價調到 416 元"
-    )
-    say("U_SUPER", "活動結束")
-    assert "（進行中）" not in dm("U_SUPER", "本場盈虧")
-    assert "本場 -432 ❌" in dm("U_SUPER", "本場盈虧")  # 結束後數字不變
+    assert main.fund_balance(GROUP) == 17000  # 報名不算，已繳才算
+    say("U_SUPER", "活動結束")  # 扣場地費 1040
+    assert main.fund_balance(GROUP) == 15960
+    reply = say("U_SUPER", "已繳", mentions=["U_B", "U_C"])
+    assert "💰 收到 460 元，已記入社團經費" in reply  # Bobby 200、Carol 60+200
+    assert say("U_SUPER", "已繳", mentions=["U_B"]).endswith("（目前 0 次）")  # 沒欠錢不記
+    fund = dm("U_SUPER", "經費")
+    assert fund.startswith("💰 群組G_TEST 社團經費：16,420 元")
+    assert "03/10 −1,040 場地費 03/10 晴天" in fund
+    assert "+7,000 會費 年繳 Alice" in fund
+    assert "+200 零打 Bobby" in fund
 
 
-def test_court_fee_override_and_missing_balls(say, dm):
-    say("U_B", "打球+1")
-    setup_finance(dm)
-    report = dm("U_SUPER", "本場盈虧")
-    assert "用球：還沒記，請打「用球 顆數」" in report
-    assert "場地費 900" in dm("U_SUPER", "場地費 900")
-
-
-def test_monthly_report(say, dm, clock):
-    clock.set(2026, 2, 20)  # 設定用的場次放在 2 月，不影響 3 月報表
+def test_cancel_does_not_charge_court_fee(say, dm, clock):
     say("U_C", "打球+1")
     say("U_SUPER", "活動結束")
+    clock.advance(minutes=5)
     setup_finance(dm)
-    say("U_SUPER", "年繳加入", mentions=["U_A"])  # 期間 1～12 月：每月 583
-    clock.set(2026, 3, 3)
     say("U_B", "打球+1 晴天")
-    say("U_C", "+1")
-    dm("U_SUPER", "用球 6")
-    say("U_SUPER", "活動結束")
-    clock.set(2026, 3, 5)
-    say("U_B", "打球+1 平價")
-    for uid in ("U_C", "U_D", "U_E"):
-        say(uid, "+1")
-    dm("U_SUPER", "用球 4")
-    say("U_SUPER", "活動結束")
-    dm("U_SUPER", "支出 200 買水")
-    dm("U_SUPER", "收入 500 贊助")
-    report = dm("U_SUPER", "盈虧統計")
-    # 收入：零打 400+480、會費 583、補助 673、其他 500；支出：場地 1200、球 750、其他 200
-    assert "📊 2026 年 3 月盈虧（2 場）" in report
-    assert "  零打 880" in report
-    assert "  會費 583（依會員期間按月分攤）" in report
-    assert "  補助 673（每場分攤）" in report
-    assert "  其他收入 500" in report and "  合計 2,636" in report
-    assert "  場地費 1,200" in report and "  球 750（10 顆，平均每場 5.0 顆）" in report
-    assert "  其他支出 200" in report and "  合計 2,150" in report
-    assert "盈虧 +486 ✅" in report
-    assert "平價：1 場，平均每場 +20 ✅" in report  # 480 - 160 - 4 顆×75
-    assert "照平均 4.0 人次零打，單價至少 115 元才打平（目前 120 元）" in report
-    assert "03/03 晴天 3 人 球 6" in report
-
-
-def test_member_fee_amortized_by_month(say, dm, clock):
-    say("U_C", "打球+1")
-    say("U_SUPER", "活動結束")
-    dm("U_SUPER", "設定會費 季繳 2000")
-    say("U_SUPER", "季繳加入", mentions=["U_A"])  # 3～5 月
-    assert "會費 667" in dm("U_SUPER", "盈虧統計 2026/3")
-    assert "會費 667" in dm("U_SUPER", "盈虧統計 2026/5")
-    assert "會費 0" in dm("U_SUPER", "盈虧統計 2026/6")
-    assert "會費 2,000" in dm("U_SUPER", "盈虧統計 2026")
-
-
-def test_yearly_report_lists_months(say, dm, clock):
-    say("U_B", "打球+1")
-    say("U_SUPER", "活動結束")
-    clock.set(2026, 4, 7)
-    say("U_B", "打球+1")
-    say("U_SUPER", "活動結束")
-    report = dm("U_SUPER", "盈虧統計 2026")
-    assert "📊 2026 年盈虧（2 場）" in report
-    assert "  3 月 1 場" in report and "  4 月 1 場" in report
-
-
-def test_cancelled_event_not_counted(say, dm):
-    say("U_B", "打球+1")
     say("U_SUPER", "活動取消")
     say("U_SUPER", "確認")
-    assert dm("U_SUPER", "本場盈虧") == "還沒有任何場次的紀錄"
+    assert main.fund_balance(GROUP) == 0
 
 
-def test_finance_is_private_and_super_only(say, dm):
-    say("U_B", "打球+1")
-    assert say("U_SUPER", "本場盈虧") == ""  # 群組裡不回應
-    assert say("U_SUPER", "盈虧統計") == ""
-    assert dm("U_A", "本場盈虧") == ""  # 其他人私訊也不回應
-    say("U_SUPER", "管理員加入", mentions=["U_A"])
-    assert dm("U_A", "盈虧統計") == ""  # 群組管理員也不行
-    assert "💰 盈虧指令" in dm("U_SUPER", "幫助")
-
-
-def test_ball_price_snapshot(say, dm, clock):
-    say("U_B", "打球+1")
-    dm("U_SUPER", "設定球價 900/12")  # 最近一場還沒有球價，一併套用
-    assert "用球 2 顆 × 75 = 150" in dm("U_SUPER", "用球 2")
+def test_settling_previous_event_charges_court_fee(say, dm, clock):
+    say("U_C", "打球+1")
     say("U_SUPER", "活動結束")
-    dm("U_SUPER", "設定球價 1000/10")
-    assert "× 75 = 150" in dm("U_SUPER", "本場盈虧")  # 舊場次不變
     clock.advance(minutes=5)
+    setup_finance(dm)
+    say("U_B", "打球+1 平價")
+    clock.advance(minutes=5)
+    assert "確認" in say("U_SUPER", "打球+1 晴天")
+    say("U_SUPER", "確認")  # 先結算上一場再開新的
+    assert main.fund_balance(GROUP) == -160  # 可以是負的
+
+
+def test_manual_entries_and_delete(say, dm):
     say("U_B", "打球+1")
-    assert "用球 2 顆 × 100 = 200" in dm("U_SUPER", "用球 2")
+    reply = dm("U_SUPER", "收入 35000 補助 市府")
+    assert reply.startswith("✅ #") and "收入 35,000 元（補助 市府）" in reply
+    assert reply.endswith("💰 社團經費：35,000 元")
+    reply = dm("U_SUPER", "支出 900 買球")
+    entry = reply.split("#")[1].split()[0]
+    assert "支出 900 元（買球）" in reply and reply.endswith("34,100 元")
+    assert dm("U_SUPER", f"刪除紀錄 {entry}") == "✅ 已刪除 03/10 -900 買球\n💰 社團經費：35,000 元"
+    assert dm("U_SUPER", f"刪除紀錄 {entry}") == "找不到這筆紀錄，先打「經費」看編號"
+    assert "支出 300 元（其他支出）" in dm("U_SUPER", "支出 300")
+    assert dm("U_SUPER", "收入 abc").startswith("❌ 格式")
+    assert dm("U_SUPER", "支出 0 水") == "❌ 金額要大於 0"
+
+
+def test_set_fund_is_not_income(say, dm):
+    say("U_B", "打球+1")
+    dm("U_SUPER", "設定經費 5000")
+    dm("U_SUPER", "收入 1000 補助")
+    assert dm("U_SUPER", "設定經費 5500") == "✅ 社團經費設為 5,500 元（調整 -500，不算收支）"
+    assert dm("U_SUPER", "設定經費 5500") == "✅ 社團經費設為 5,500 元"
+    assert dm("U_SUPER", "設定經費 -200").startswith("✅ 社團經費設為 -200 元")
+    report = dm("U_SUPER", "盈虧")
+    assert "收入 1,000\n  補助 1,000" in report and "調整" not in report
+
+
+def test_yearly_report(say, dm, clock):
+    clock.set(2026, 2, 20)
+    say("U_C", "打球+1")
+    say("U_SUPER", "活動結束")
+    setup_finance(dm)
+    dm("U_SUPER", "設定經費 10000")
+    dm("U_SUPER", "收入 35000 補助")
+    say("U_SUPER", "年繳加入", mentions=["U_A"])
+    clock.set(2026, 3, 3)
+    say("U_B", "打球+1 晴天")
+    say("U_SUPER", "活動結束")
+    say("U_SUPER", "已繳", mentions=["U_B"])
+    dm("U_SUPER", "支出 900 買球")
+    dm("U_SUPER", "支出 900 買球")
+    clock.set(2025, 12, 1)
+    dm("U_SUPER", "收入 999 去年")  # 去年的不算
+    clock.set(2026, 3, 4)
+    report = dm("U_SUPER", "盈虧")
+    assert report == (
+        "📊 群組G_TEST 2026 年盈虧\n\n"
+        "收入 42,200\n"
+        "  補助 35,000\n"
+        "  會費 7,000\n"
+        "  零打 200\n"
+        "支出 2,840\n"
+        "  買球 1,800（2 筆）\n"
+        "  場地費 1,040\n"
+        "──────────\n"
+        "賺 +39,360 ✅\n\n"
+        "每月\n"
+        "  2 月 +42,000 ✅\n"
+        "  3 月 -2,640 ❌\n\n"
+        "目前社團經費 50,359 元"
+    )
+    assert dm("U_SUPER", "今年盈虧") == report
+    march = dm("U_SUPER", "盈虧 2026/3")
+    assert "2026 年 3 月盈虧" in march and "賠 -2,640 ❌" in march and "每月" not in march
+    assert "收入 999" in dm("U_SUPER", "盈虧統計 2025")
+    assert dm("U_SUPER", "盈虧 2026/13") == "❌ 月份要在 1～12 之間"
+
+
+def test_removed_commands(say, dm):
+    say("U_B", "打球+1")
+    for text in ("用球 8", "設定球價 900/12", "本場盈虧", "場地費 900"):
+        assert dm("U_SUPER", text).startswith("這個指令已經拿掉了")
+
+
+def test_finance_private_only_for_owners(say, dm):
+    say("U_B", "打球+1")
+    assert say("U_SUPER", "經費") == ""  # 球友群組裡不回應
+    assert say("U_SUPER", "盈虧") == ""
+    assert dm("U_A", "經費") == ""
+    say("U_SUPER", "管理員加入", mentions=["U_A"])
+    assert dm("U_A", "盈虧") == ""  # 群組管理員私訊也不行
+    assert "💰 社團經費（私訊）" in dm("U_SUPER", "幫助")
+
+
+FIN = "G_FIN"
+
+
+def test_finance_group(say, dm, clock):
+    say("U_B", "打球+1")
+    say("U_SUPER", "活動結束")
+    clock.advance(minutes=5)
+    say("U_SUPER", "設定團長", mentions=["U_A"])
+    assert say("U_B", "設定帳務群組", group_id=FIN) == ""  # 一般人不行
+    reply = say("U_A", "設定帳務群組", group_id=FIN)
+    assert reply.startswith("✅ 這個群組是「群組G_TEST」的帳務群組")
+    assert say("U_A", "設定經費 3000", group_id=FIN).startswith("✅ 社團經費設為 3,000 元")
+    assert say("U_SUPER", "收入 500 贊助", group_id=FIN).endswith("3,500 元")
+    assert say("U_C", "經費", group_id=FIN).startswith("💰 群組G_TEST 社團經費：3,500 元")  # 都能看
+    assert say("U_C", "支出 100 水", group_id=FIN) == "⚠️ 只有團長和管理員可以記帳或改設定"
+    assert "💰 社團經費（帳務群組）" in say("U_C", "幫助", group_id=FIN)
+    assert "管理群組" not in say("U_C", "幫助", group_id=FIN)
+    assert "群組G_FIN" not in dm("U_SUPER", "管理群組")  # 帳務群組不會被當成社團
+    assert say("U_C", "取消帳務群組", group_id=FIN) == ""
+    assert say("U_A", "取消帳務群組", group_id=FIN) == "✅ 這個群組不再是帳務群組"
+    assert say("U_C", "經費", group_id=FIN) == ""
+
+
+def test_linked_group_cannot_be_finance_group(say, dm, clock):
+    say("U_B", "打球+1")
+    say("U_SUPER", "活動結束")
+    say("U_SUPER", "綁定社團", group_id="G_TEMP")
+    assert say("U_SUPER", "設定帳務群組", group_id="G_TEMP").startswith("⚠️")
+
+
+def test_input_errors(say, dm):
+    say("U_B", "打球+1")
+    assert dm("U_SUPER", "設定會費 月繳 100").startswith("❌ 格式")
+    assert dm("U_SUPER", "設定經費 abc").startswith("❌ 格式")
+    assert dm("U_SUPER", "刪除紀錄 abc") == "找不到這筆紀錄，先打「經費」看編號"
+    assert dm("U_SUPER", "刪除場地 火星") == "找不到場地「火星」"
 
 
 def test_managed_group_switch(say, dm, clock):
@@ -166,25 +212,8 @@ def test_managed_group_switch(say, dm, clock):
     listing = dm("U_SUPER", "管理群組")
     assert "群組G_OTHER（目前）" in listing  # 預設是最近開團的群組
     number = [line for line in listing.split("\n") if "群組G_TEST" in line][0].strip()[0]
-    assert dm("U_SUPER", f"管理群組 {number}") == "✅ 之後的盈虧指令都看「群組G_TEST」"
+    assert dm("U_SUPER", f"管理群組 {number}") == "✅ 之後私訊的指令都是管理「群組G_TEST」"
     assert main.managed_group("U_SUPER") == GROUP
-
-
-def test_input_errors(say, dm):
-    say("U_B", "打球+1")
-    assert dm("U_SUPER", "用球 abc").startswith("❌ 格式：用球 8")
-    assert dm("U_SUPER", "設定球價 abc").startswith("❌ 格式")
-    assert dm("U_SUPER", "設定會費 月繳 100").startswith("❌ 格式")
-    assert dm("U_SUPER", "盈虧統計 2026/13") == "❌ 月份要在 1～12 之間"
-    assert dm("U_SUPER", "刪除場地 火星") == "找不到場地「火星」"
-
-
-def test_event_opened_before_upgrade_still_finalized(say, dm):
-    say("U_B", "打球+1")
-    with main.db_cursor() as cur:  # 模擬升級前開的活動：沒有 event_ledger
-        cur.execute("DELETE FROM event_ledger")
-    say("U_SUPER", "活動結束")
-    assert "零打 1 人次 × 60 = 60" in dm("U_SUPER", "本場盈虧")
 
 
 def test_open_requires_venue_name_when_last_one_unknown(say, dm, clock):

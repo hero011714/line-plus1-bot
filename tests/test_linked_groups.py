@@ -10,8 +10,7 @@ def setup_club(say, dm, clock):
     say("U_C", "打球+1")  # 主群組先有資料
     say("U_SUPER", "活動結束")
     clock.advance(minutes=5)
-    dm("U_SUPER", "設定球價 900/12")
-    dm("U_SUPER", "設定場地 晴天 場地費1040 零打200 補助35000")
+    dm("U_SUPER", "設定場地 晴天 場地費1040 零打200")
     dm("U_SUPER", "設定場地 華夏金城 場地費160 零打120 只收零打")
     say("U_SUPER", "年繳加入", mentions=["U_A"])
     say("U_SUPER", "管理員加入", mentions=["U_D"])
@@ -70,14 +69,12 @@ def test_finance_and_attendance_merged(say, dm, clock):
     setup_club(say, dm, clock)
     bind(say)
     say("U_B", "打球+1 華夏金城", group_id=TEMP)
-    dm("U_SUPER", "用球 4")
     say("U_SUPER", "活動結束", group_id=TEMP)
     clock.advance(minutes=5)
     say("U_C", "打球+1 晴天")
     say("U_SUPER", "活動結束")
-    report = dm("U_SUPER", "盈虧統計")
-    assert "華夏金城［群組G_TEMP］ 1 人 球 4" in report
-    assert "晴天 2 人" in report  # Carol + Alice（會員）
+    report = dm("U_SUPER", "盈虧")
+    assert "場地費 1,200（2 筆）" in report  # 臨時群組那場 160 + 主群組 1040，都扣社團經費
     ranking = say("U_C", "出席統計", group_id=TEMP)
     assert "Bobby 1 場" in ranking and "Carol 2 場" in ranking  # 兩個群組合在一起
     status = say("U_SUPER", "狀態")

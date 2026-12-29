@@ -7,7 +7,9 @@ from tests.helpers import balance
 def test_paid_with_self_and_mentions(say):
     say("U_SUPER", "打球+1")
     say("U_A", "+1")
-    assert say("U_SUPER", "已繳 我", mentions=["U_A"]) == "✅ 已清除 Alice, 社長Willie 的帳目（目前 0 次）"
+    assert say("U_SUPER", "已繳 我", mentions=["U_A"]) == (
+        "✅ 已清除 Alice, 社長Willie 的帳目（目前 0 次）\n💰 收到 120 元，已記入社團經費")
+    assert main.fund_balance(GROUP) == 120
     assert balance("U_SUPER") == (0, 0) and balance("U_A") == (0, 0)
     assert say("U_C", "群組帳單") == "✅ 目前無欠款"
 
@@ -21,7 +23,7 @@ def test_paid_can_target_super_admin(say):
 
 def test_paid_by_plain_name_and_errors(say):
     say("U_B", "打球+1")
-    assert say("U_SUPER", "已繳 Bobby") == "✅ 已清除 Bobby 的帳目（目前 0 次）"
+    assert say("U_SUPER", "已繳 Bobby").startswith("✅ 已清除 Bobby 的帳目（目前 0 次）")
     assert say("U_SUPER", "已繳").startswith("❌")
     assert say("U_SUPER", "已繳 不存在的人").startswith("❌")
 
@@ -45,8 +47,7 @@ def test_status(say, dm, clock):
     say("U_C", "打球+1")
     say("U_SUPER", "活動結束")
     clock.advance(minutes=5)
-    dm("U_SUPER", "設定球價 900/12")
-    dm("U_SUPER", "設定場地 晴天 場地費1040 零打200 補助35000")
+    dm("U_SUPER", "設定場地 晴天 場地費1040 零打200")
     dm("U_SUPER", "設定會費 年繳 7000")
     say("U_SUPER", "管理員加入", mentions=["U_A"])
     say("U_SUPER", "年繳加入", mentions=["U_A", "U_B"])
@@ -72,13 +73,13 @@ def test_status(say, dm, clock):
     )
 
     detail = say("U_SUPER", "晴天")
-    assert detail.startswith("🏟 晴天\n\n⚙️ 設定\n  場地費 1040、零打 200、補助 35000／年（52 場，每場 673）、會員免費")
-    assert "人數上限 10｜單次最多 +10｜球價 75／顆" in detail
+    assert detail.startswith("🏟 晴天\n\n⚙️ 設定\n  場地費 1040、零打 200、會員免費")
+    assert "人數上限 10｜單次最多 +10" in detail
     assert "會費 年繳 7,000" in detail
     assert "🟢 進行中：03/10（二）開團｜報名 2／10，剩 8 位" in detail
     assert "會員在名單上 0 位，1 位讓出" in detail
-    assert "本月 1 場｜平均 2.0 人｜平均用球 未記錄｜場次盈虧 +33 ✅" in detail
-    assert "最近一場 03/10（二）：2 人｜⚠️ 還沒記用球" in detail
+    assert "本月 1 場｜平均 2.0 人" in detail
+    assert "最近一場 03/10（二）：2 人" in detail
     assert "群組欠款 460 元（2 人）" in detail  # Carol 60+200、David 200
     assert "👥 會員 2 位\n  年繳 2｜不自動報名 1 位\n  30 天內沒有人到期" in detail
     assert "管理員：Alice" in detail
