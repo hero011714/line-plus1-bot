@@ -1011,6 +1011,12 @@ def _use_trial(cur, group_id: str, user_id: str, name: str, source: str) -> tupl
     row = cur.fetchone()
     if row is not None and row[0] != "eligible":
         return False, False
+    # 在任何一個社團打過就不算第一次（私訊不算社團）
+    cur.execute(
+        "SELECT 1 FROM users WHERE user_id=%s AND group_id <> %s AND trial_state='used' "
+        "AND left(group_id, 8) <> 'private_' LIMIT 1", (user_id, group_id)
+    )
+    played_elsewhere = cur.fetchone() is not None
     cur.execute(
         """
         INSERT INTO users (user_id, group_id, name, count, last_fetch, trial_state)
@@ -1019,6 +1025,8 @@ def _use_trial(cur, group_id: str, user_id: str, name: str, source: str) -> tupl
         """,
         (user_id, group_id, name),
     )
+    if played_elsewhere:
+        return False, False
     return True, source in ("self", "waitlist")
 
 
@@ -1943,7 +1951,7 @@ def _known_groups() -> list[str]:
             "AND group_id NOT IN (SELECT group_id FROM group_links) "
             "AND group_id NOT IN (SELECT group_id FROM config "
             "                     WHERE key IN ('finance_club', 'bot_left')) "
-            "GROUP BY group_id ORDER BY MAX(last_fetch) DESC"
+            "GROUP BY group_id ORDER BY group_id"  # 順序固定，編號才不會在選的時候變動
         )
         return [r[0] for r in cur.fetchall()]
 
@@ -1983,6 +1991,23 @@ def managed_group(user_id: str, exclude: str | None = None) -> str | None:
     if row:
         return row[0]
     return known[0] if known else None
+
+
+def _club_choice(user_id: str, chat_id: str, command: str,
+                 number: str | None) -> tuple[str | None, str | None]:
+    """「設定帳務群組」「綁定社團」要用哪個社團。回傳 (社團, 要回覆的選單)。
+    只有一個可選就直接用；不只一個就列出來讓人選，不自動猜。"""
+    clubs = [g for g in groups_for(user_id) if g != chat_id]
+    if number and 1 <= int(number) <= len(clubs):
+        return clubs[int(number) - 1], None
+    if not number and len(clubs) <= 1:
+        return (clubs[0] if clubs else None), None
+    if not clubs:
+        return None, None
+    lines = ["沒有這個編號" if number else "要用哪個社團？"]
+    lines += [f"  {i}. {_group_label(g)}" for i, g in enumerate(clubs, 1)]
+    lines.append(f"請打「{command} 編號」，例如「{command} 1」")
+    return None, "\n".join(lines)
 
 
 def set_managed_group(user_id: str, group_id: str) -> None:
@@ -2649,7 +2674,7 @@ def build_help_message(is_admin: bool, is_super: bool,
             "全部清零：社團所有人的帳目歸零（不算收入，需確認）",
             "綁定社團：讓臨時群組共用社團（在臨時群組裡打）",
             "解除綁定：臨時群組不再共用社團資料",
-            "設定帳務群組：在你們的帳務群組裡打",
+            "設定帳務群組：在你們的帳務群組裡打（管理多個社團時會請你選）",
             "記帳：私訊機器人或在帳務群組打「幫助」",
         ]
     if is_super:
@@ -3413,15 +3438,21 @@ def _handle_message(event) -> None:
             # 帳務群組沒有自己的球友和名單，在這裡做這些事不會動到社團的資料
             reply(reply_token, f"⚠️ 這是帳務群組，這個指令請到「{_group_label(fin_club)}」群組裡打")
             return
-    if text == "設定帳務群組" and in_group and (is_super or led_clubs(user_id)):
-        club = managed_group(user_id, exclude=chat_id)
+    choice = re.fullmatch(r"(設定帳務群組|綁定社團)\s*([0-9]{1,3})?", text)
+    choice_command, choice_number = choice.groups() if choice else (None, None)
+    if choice_command == "設定帳務群組" and in_group and (is_super or led_clubs(user_id)):
         with db_cursor() as cur:
             own_data = _has_own_data(cur, chat_id)
         if own_data:
             reply(reply_token, "⚠️ 這個群組本身就是社團（有自己的場次或帳目），不能當帳務群組。\n"
                                "請另外開一個新群組，在那裡打「設定帳務群組」")
             return
-        if linked or club is None:
+        club, menu = (None, None) if linked else _club_choice(
+            user_id, chat_id, choice_command, choice_number)
+        if menu:
+            reply(reply_token, menu)
+            return
+        if club is None:
             reply(reply_token, "⚠️ 這個群組不能當帳務群組（請用一個新開的群組）")
             return
         set_finance_group(chat_id, club)
@@ -3555,8 +3586,15 @@ def _handle_message(event) -> None:
             return
 
     # 綁定臨時群組：超級管理員，或任何社團的管理員（綁到自己帶的社團）
-    if text == "綁定社團" and in_group and (is_super or led_clubs(user_id)):
-        club = managed_group(user_id, exclude=chat_id)
+    if choice_command == "綁定社團" and in_group and (is_super or led_clubs(user_id)):
+        club, menu = _club_choice(user_id, chat_id, choice_command, choice_number)
+        with db_cursor() as cur:
+            blocked = _has_own_data(cur, chat_id) or finance_club_of(chat_id)
+        if menu and not blocked:
+            reply(reply_token, menu)
+            return
+        if menu:  # 這個群組本來就不能綁：直接說明原因，不用選
+            club = next(g for g in groups_for(user_id) if g != chat_id)
         status = link_group(chat_id, club, user_id) if club else "self"
         messages = {
             "ok": f"✅ 這個群組已綁定到「{_group_label(club or '')}」\n"

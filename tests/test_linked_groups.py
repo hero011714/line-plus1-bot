@@ -18,7 +18,9 @@ def setup_club(say, dm, clock):
 
 
 def bind(say):
-    reply = say("U_SUPER", "綁定社團", group_id=TEMP)
+    menu = say("U_SUPER", "綁定社團", group_id=TEMP)
+    assert "2. 群組G_TEST" in menu and main.club_of(TEMP) == TEMP
+    reply = say("U_SUPER", "綁定社團 2", group_id=TEMP)
     assert reply.startswith("✅ 這個群組已綁定到「群組G_TEST」")
 
 
@@ -162,7 +164,7 @@ def test_managed_group_list_excludes_temp_groups(say, dm, clock):
 def test_clear_all_from_temp_group_clears_club(say, clock):
     say("U_B", "打球+1")
     say("U_SUPER", "活動結束")
-    say("U_SUPER", "綁定社團", group_id="G_TEMP")
+    say("U_SUPER", "綁定社團 2", group_id="G_TEMP")
     assert "共 1 人、60 元" in say("U_SUPER", "全部清零", group_id="G_TEMP")
     assert say("U_SUPER", "確認", group_id="G_TEMP").startswith("✅ 已把 1 人")
     assert balance("U_B") == (0, 0)
@@ -171,7 +173,7 @@ def test_clear_all_from_temp_group_clears_club(say, clock):
 def test_confirm_new_event_in_temp_group(say, clock):
     say("U_B", "打球+1")
     say("U_SUPER", "活動結束")
-    say("U_SUPER", "綁定社團", group_id="G_TEMP")
+    say("U_SUPER", "綁定社團 2", group_id="G_TEMP")
     clock.advance(minutes=5)
     say("U_B", "打球+1", group_id="G_TEMP")
     clock.advance(minutes=5)

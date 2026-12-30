@@ -193,7 +193,7 @@ def test_finance_group(say, dm, clock):
 def test_linked_group_cannot_be_finance_group(say, dm, clock):
     say("U_B", "打球+1")
     say("U_SUPER", "活動結束")
-    say("U_SUPER", "綁定社團", group_id="G_TEMP")
+    say("U_SUPER", "綁定社團 2", group_id="G_TEMP")
     assert say("U_SUPER", "設定帳務群組", group_id="G_TEMP").startswith("⚠️")
 
 
@@ -244,7 +244,7 @@ def test_private_replies_name_the_club(say, dm, clock):
     assert dm("U_SUPER", "設定單價 80", raw=True).startswith("［群組G_OTHER］✅")
     assert dm("U_SUPER", "經費", raw=True).startswith("💰 群組G_OTHER")  # 本來就有名稱
     assert say("U_SUPER", "收入 100 贊助", group_id=FIN) == ""  # 不是帳務群組
-    say("U_SUPER", "設定帳務群組", group_id=FIN)
+    say("U_SUPER", "設定帳務群組 2", group_id=FIN)
     assert say("U_SUPER", "收入 100 贊助", group_id=FIN).startswith("✅ #")  # 帳務群組不用標
     # 後面的回覆不會殘留標示
     assert not dm("U_SUPER", "經費", raw=True).startswith("［")
@@ -327,7 +327,7 @@ def test_removed_club_is_not_managed_anymore(say, dm, clock, line):
     say("U_B", "打球+1", group_id="G_OTHER")
     say("U_B", "打球+1", group_id="G_OTHER")
     say("U_SUPER", "活動結束", group_id="G_OTHER")
-    say("U_SUPER", "設定帳務群組", group_id=FIN)  # 連到目前管理的 G_OTHER
+    say("U_SUPER", "設定帳務群組 1", group_id=FIN)  # G_OTHER
     dm("U_SUPER", "管理群組 1")
     assert "群組G_OTHER（目前）" in dm("U_SUPER", "管理群組")
     say("U_SUPER", "退出群組", group_id="G_OTHER")
@@ -390,7 +390,7 @@ def test_club_group_cannot_become_finance_group(say, dm, clock):
 def test_finance_group_rejects_club_commands(say, clock):
     say("U_B", "打球+1")
     say("U_SUPER", "活動結束")
-    say("U_SUPER", "設定帳務群組", group_id=FIN)
+    say("U_SUPER", "設定帳務群組 2", group_id=FIN)
     for text in ("已繳", "季繳加入", "設定管理員"):
         reply = say("U_SUPER", text, mentions=["U_B"], group_id=FIN)
         assert reply == "⚠️ 這是帳務群組，這個指令請到「群組G_TEST」群組裡打", text
@@ -450,3 +450,22 @@ def test_venue_commands_in_club_group_give_hint(say):
         assert "帳務群組或私訊" in say("U_SUPER", text), text
         assert say("U_B", text) == "", text
     assert main.get_venues(GROUP) == []
+
+
+def test_choose_club_for_finance_group(say, dm, clock):
+    say("U_B", "打球+1")
+    say("U_SUPER", "活動結束")
+    main.set_managed_group("U_SUPER", GROUP)  # 私訊選了哪個都不影響
+    menu = ("  1. 群組G_OTHER\n  2. 群組G_TEST\n"
+            "請打「設定帳務群組 編號」，例如「設定帳務群組 1」")
+    assert say("U_SUPER", "設定帳務群組", group_id=FIN) == "要用哪個社團？\n" + menu
+    assert main.finance_club_of(FIN) is None  # 還沒選就不綁
+    assert say("U_SUPER", "設定帳務群組 9", group_id=FIN) == "沒有這個編號\n" + menu
+    clock.advance(minutes=5)
+    say("U_B", "哈囉", group_id="G_OTHER")  # 中間有人講話，編號不會變
+    assert "群組G_OTHER" in say("U_SUPER", "設定帳務群組1", group_id=FIN)
+    assert "群組G_TEST" in say("U_SUPER", "設定帳務群組 2", group_id=FIN)  # 選錯可以直接改
+    assert main.finance_club_of(FIN) == GROUP
+    say("U_SUPER", "設定管理員", mentions=["U_A"])
+    assert "群組G_TEST" in say("U_A", "設定帳務群組", group_id="G_FIN2")  # 只有一個社團：直接綁
+    assert say("U_A", "設定帳務群組 2", group_id="G_FIN3").startswith("沒有這個編號\n  1. 群組G_TEST")

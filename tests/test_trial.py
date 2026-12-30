@@ -76,10 +76,18 @@ def test_member_participation_uses_trial(say):
     assert balance("U_NEW") == (2, 60)
 
 
-def test_trial_is_per_group(say):
+def test_played_in_another_club_is_not_first_time(say):
     say("U_A", "打球+1")
-    say("U_NEW", "+1")
+    assert "第一次零打免費" in say("U_NEW", "+1")
     say("U_A", "打球+1", group_id="G_OTHER")  # 第一次先提醒綁定
     say("U_A", "打球+1", group_id="G_OTHER")
-    assert "第一次零打免費" in say("U_NEW", "+1", group_id="G_OTHER")
-    assert main.get_balance("U_NEW", "G_OTHER") == (1, 0)
+    assert "免費" not in say("U_NEW", "+1", group_id="G_OTHER")
+    assert main.get_balance("U_NEW", "G_OTHER") == (1, 60)
+    assert "第一次零打免費" in say("U_NEW2", "+1", group_id="G_OTHER")  # 真的新朋友照樣免費
+
+
+def test_only_chatting_elsewhere_keeps_trial(say, dm):
+    say("U_NEW", "哈囉", group_id="G_OTHER")  # 只講過話、沒打過
+    dm("U_NEW", "查帳")
+    say("U_A", "打球+1")
+    assert "第一次零打免費" in say("U_NEW", "+1")
