@@ -38,7 +38,7 @@ from linebot.v3.messaging import (
     TextMessageV2,
     UserMentionTarget,
 )
-from linebot.v3.webhooks import JoinEvent, MemberJoinedEvent, MessageEvent, TextMessageContent
+from linebot.v3.webhooks import JoinEvent, LeaveEvent, MemberJoinedEvent, MessageEvent, TextMessageContent
 from psycopg2 import pool as pg_pool
 from starlette.concurrency import run_in_threadpool
 
@@ -538,6 +538,19 @@ def init_tables() -> bool:
                     "ON CONFLICT DO NOTHING",
                     (key, str(value)),
                 )
+
+            # 團長和管理員合併成「管理員」，每個社團一位（只做一次）：
+            # 已經有團長的照舊；沒有團長、原本剛好只有一位管理員的，就由他擔任。
+            # 舊的 group_admins 資料保留，但不再使用。
+            if not _get_config_text(cur, "default", "admins_merged"):
+                cur.execute(
+                    "INSERT INTO config (group_id, key, value) "
+                    "SELECT group_id, 'club_leader', MIN(user_id) FROM group_admins "
+                    "WHERE user_id <> %s GROUP BY group_id HAVING COUNT(*) = 1 "
+                    "ON CONFLICT DO NOTHING",
+                    (ADMIN_ID or "",),
+                )
+                _set_config(cur, "default", "admins_merged", "1")
         _schema_ready = True
         log.info("Tables initialized successfully")
         return True
@@ -726,13 +739,13 @@ def is_super_admin(user_id: str) -> bool:
 
 
 def get_leader(group_id: str) -> str | None:
-    """社團的團長（每個社團最多一位）。"""
+    """社團的管理員（每個社團最多一位）。"""
     with db_cursor() as cur:
         return _get_config_text(cur, group_id, "club_leader")
 
 
 def led_clubs(user_id: str) -> list[str]:
-    """這個人擔任團長的社團。"""
+    """這個人擔任管理員的社團。"""
     with db_cursor() as cur:
         cur.execute("SELECT group_id FROM config WHERE key='club_leader' AND value=%s "
                     "ORDER BY group_id", (user_id,))
@@ -744,12 +757,12 @@ def is_leader(user_id: str, group_id: str) -> bool:
 
 
 def is_owner(user_id: str, group_id: str) -> bool:
-    """在這個社團擁有最高權限：超級管理員或團長。"""
+    """在這個社團擁有最高權限：超級管理員或社團管理員。"""
     return is_super_admin(user_id) or is_leader(user_id, group_id)
 
 
 def set_leader(group_id: str, user_id: str) -> str | None:
-    """設定團長（原本的團長就卸任）。回傳原本的團長。"""
+    """設定管理員（原本的就卸任）。回傳原本的管理員。"""
     with db_cursor() as cur:
         previous = _get_config_text(cur, group_id, "club_leader")
         _set_config(cur, group_id, "club_leader", user_id)
@@ -760,45 +773,6 @@ def remove_leader(group_id: str) -> bool:
     with db_cursor() as cur:
         cur.execute("DELETE FROM config WHERE group_id=%s AND key='club_leader'", (group_id,))
         return cur.rowcount > 0
-
-
-def is_group_admin(user_id: str, group_id: str) -> bool:
-    if is_owner(user_id, group_id):
-        return True
-    with db_cursor() as cur:
-        cur.execute(
-            "SELECT 1 FROM group_admins WHERE group_id=%s AND user_id=%s", (group_id, user_id)
-        )
-        return cur.fetchone() is not None
-
-
-def add_group_admin(group_id: str, user_id: str, name: str, added_by: str) -> None:
-    with db_cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO group_admins (group_id, user_id, name, added_by, added_at)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (group_id, user_id) DO UPDATE SET name = EXCLUDED.name
-            """,
-            (group_id, user_id, name, added_by, now_ts()),
-        )
-
-
-def remove_group_admin(group_id: str, user_id: str) -> bool:
-    with db_cursor() as cur:
-        cur.execute(
-            "DELETE FROM group_admins WHERE group_id=%s AND user_id=%s", (group_id, user_id)
-        )
-        return cur.rowcount > 0
-
-
-def get_group_admins(group_id: str) -> list[tuple[str, str]]:
-    with db_cursor() as cur:
-        cur.execute(
-            "SELECT user_id, name FROM group_admins WHERE group_id=%s ORDER BY added_at",
-            (group_id,),
-        )
-        return cur.fetchall()
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1167,16 +1141,12 @@ def open_event(group_id: str, user_id: str, name: str,
     today = today_tw()
     with db_cursor(transaction=True) as cur:
         _lock_group(cur, group_id)
-        active = _active_event(cur, group_id, now, ek)
-        if active:
-            cur.execute("SELECT started_at FROM events WHERE group_id=%s", (ek,))
-            return SignupResult("active", remaining_hours=0, position=cur.fetchone()[0])
+        # 先確認場地沒問題，再問要不要結束上一場（避免上一場結束了、新的卻開不成）
         venue = None
         if venue_name:
             venue = _get_venue(cur, group_id, venue_name)
             if venue is None:
                 return SignupResult("no_venue", venue=venue_name)
-            _set_config(cur, group_id, "current_venue", venue.name)
         else:
             current = _get_config_text(cur, group_id, "current_venue")
             venue = _get_venue(cur, group_id, current) if current else None
@@ -1185,6 +1155,11 @@ def open_event(group_id: str, user_id: str, name: str,
                 if cur.fetchone():
                     # 有設定場地、但不知道這次在哪打：請對方寫上場地名稱，避免場地費扣錯
                     return SignupResult("need_venue")
+        if _active_event(cur, group_id, now, ek):
+            cur.execute("SELECT started_at FROM events WHERE group_id=%s", (ek,))
+            return SignupResult("active", remaining_hours=0, position=cur.fetchone()[0])
+        if venue_name:
+            _set_config(cur, group_id, "current_venue", venue.name)
         price = _get_config_int(cur, group_id, "price", DEFAULT_PRICE)
         if venue and venue.casual_price is not None:
             price = venue.casual_price
@@ -1535,7 +1510,7 @@ def build_my_attendance(user_id: str, user_name: str, group_id: str) -> str:
 
 
 # ══════════════════════════════════════════════════════════════════
-# 場地、每場紀錄、社團經費（超級管理員和團長在私訊或帳務群組裡看）
+# 場地、每場紀錄、社團經費（超級管理員和管理員在私訊或帳務群組裡看）
 # ══════════════════════════════════════════════════════════════════
 
 @dataclass
@@ -1743,6 +1718,7 @@ class DeletedEntry:
     note: str
     restored: str | None = None  # 恢復了誰的帳目（零打）
     count: int = 0
+    calibrated: bool = False  # 之後有「設定經費」：餘額以那次設定為準，不變
 
 
 def delete_fund_entry(group_id: str, entry_id: int) -> DeletedEntry | None:
@@ -1757,6 +1733,11 @@ def delete_fund_entry(group_id: str, entry_id: int) -> DeletedEntry | None:
             return None
         day, amount, category, note, ref_user, ref_count = row
         deleted = DeletedEntry(day, amount, category, note)
+        # 之後又「設定經費」過的話，餘額以那次的實際金額為準：把差額併進那次調整
+        cur.execute("UPDATE fund_entries SET amount=amount+%s WHERE id = ("
+                    "SELECT id FROM fund_entries WHERE group_id=%s AND category=%s AND id > %s "
+                    "ORDER BY id LIMIT 1)", (amount, group_id, ADJUST, entry_id))
+        deleted.calibrated = cur.rowcount > 0
         if category == "零打" and ref_user and amount > 0:
             cur.execute("UPDATE users SET count=count+%s, amount=amount+%s "
                         "WHERE user_id=%s AND group_id=%s RETURNING name",
@@ -1794,27 +1775,43 @@ def _charge_court_fee(cur, group_id: str, chat: str | None = None) -> bool:
     return cur.fetchone() is None
 
 
-def _fund_line(entry_id: int, day: date, amount: int, category: str, note: str) -> str:
-    sign = "+" if amount >= 0 else "−"
-    label = category + (f" {note}" if note else "")
-    return f"  #{entry_id} {day:%m/%d} {sign}{abs(amount):,} {label}"
+def _pm(n: int) -> str:
+    """＋1,000／－500（全形符號，LINE 裡比較整齊）。"""
+    return f"{'＋' if n >= 0 else '－'}{abs(n):,}"
+
+
+def _fund_label(day: date, category: str, note: str) -> str:
+    # 場地費的備註開頭是活動日期；跟記錄日期同一天就不重複顯示
+    if note.startswith(f"{day:%m/%d} "):
+        note = note[6:]
+    return category + (f" {note}" if note else "")
 
 
 def build_fund_message(group_id: str, limit: int = 10) -> str:
     with db_cursor() as cur:
-        balance = _fund_balance(cur, group_id)
         cur.execute(
-            "SELECT id, entry_date, amount, category, note FROM fund_entries "
-            "WHERE group_id=%s ORDER BY id DESC LIMIT %s",
+            "SELECT id, entry_date, amount, category, note, running FROM ("
+            "  SELECT *, SUM(amount) OVER (ORDER BY id) AS running FROM fund_entries "
+            "  WHERE group_id=%s) t ORDER BY id DESC LIMIT %s",
             (group_id, limit),
         )
         rows = cur.fetchall()
-    lines = [f"💰 {_group_label(group_id)} 社團經費：{balance:,} 元"]
-    if rows:
-        lines += ["", f"最近 {len(rows)} 筆："] + [_fund_line(*r) for r in rows]
-        lines.append("（記錯了可以打「刪除紀錄 編號」）")
-    else:
-        lines.append("還沒有任何紀錄，先打「設定經費 目前金額」")
+        balance = _fund_balance(cur, group_id)
+    lines = [f"💰 {_group_label(group_id)}｜社團經費", f"餘額 {balance:,} 元"]
+    if not rows:
+        lines += ["", "還沒有任何紀錄，先打「設定經費 目前金額」"]
+        return "\n".join(lines)
+    current_day = None
+    for entry_id, day, amount, category, note, running in rows:
+        if day != current_day:
+            lines += ["", f"{day:%m/%d}"]
+            current_day = day
+        if category == ADJUST:
+            text = f"設定經費為 {int(running):,}"
+        else:
+            text = f"{_pm(amount)}　{_fund_label(day, category, note)}"
+        lines.append(f"  {text}　#{entry_id}")
+    lines += ["", "刪除記錯的：打「刪除紀錄 編號」"]
     return "\n".join(lines)
 
 
@@ -1848,15 +1845,16 @@ def build_fund_report(group_id: str, year: int | None = None, month: int | None 
     total_in, total_out = sum(a for _, a, _ in income), sum(a for _, a, _ in expense)
 
     def item(c: str, a: int, n: int) -> str:
-        return f"  {c} {a:,}" + (f"（{n} 筆）" if n > 1 else "")
+        return f"  {_pm(a)}　{c}" + (f"（{n} 筆）" if n > 1 else "")
 
-    lines = [f"📊 {_group_label(group_id)} {title}盈虧", "", f"收入 {total_in:,}"]
-    lines += [item(*x) for x in income] or ["  （無）"]
+    net = total_in - total_out
+    verdict = f"賺 {net:,} 元 ✅" if net >= 0 else f"賠 {-net:,} 元 ❌"
+    lines = [f"📊 {_group_label(group_id)}｜{title}盈虧", verdict, "", f"收入 {total_in:,}"]
+    lines += [item(c, a, n) for c, a, n in income] or ["  （無）"]
     lines += [f"支出 {total_out:,}"]
-    lines += [item(*x) for x in expense] or ["  （無）"]
-    lines += ["──────────", f"{'賺' if total_in >= total_out else '賠'} {_signed(total_in - total_out)}"]
+    lines += [item(c, -a, n) for c, a, n in expense] or ["  （無）"]
     if not month and len(by_month) > 1:
-        lines += ["", "每月"] + [f"  {m} 月 {_signed(int(a))}" for m, a in by_month]
+        lines += ["", "每月"] + [f"  {m} 月　{_pm(int(a))}" for m, a in by_month]
     lines += ["", f"目前社團經費 {balance:,} 元"]
     return "\n".join(lines)
 
@@ -1943,14 +1941,15 @@ def _known_groups() -> list[str]:
         cur.execute(
             "SELECT group_id FROM users WHERE left(group_id, 8) <> 'private_' "
             "AND group_id NOT IN (SELECT group_id FROM group_links) "
-            "AND group_id NOT IN (SELECT group_id FROM config WHERE key='finance_club') "
+            "AND group_id NOT IN (SELECT group_id FROM config "
+            "                     WHERE key IN ('finance_club', 'bot_left')) "
             "GROUP BY group_id ORDER BY MAX(last_fetch) DESC"
         )
         return [r[0] for r in cur.fetchall()]
 
 
 def groups_for(user_id: str) -> list[str]:
-    """私訊裡可以管理的社團：超級管理員是全部，團長是自己帶的社團。"""
+    """私訊裡可以管理的社團：超級管理員是全部，管理員是自己帶的社團。"""
     return _known_groups() if is_super_admin(user_id) else led_clubs(user_id)
 
 
@@ -1958,7 +1957,7 @@ def managed_group(user_id: str, exclude: str | None = None) -> str | None:
     """私訊裡的盈虧指令要看哪個群組：手動選過的優先，否則用最近開團的群組。
 
     exclude：不要選這個群組（綁定臨時群組時，社團不能是它自己）。
-    團長只能管自己帶的社團。
+    管理員只能管自己帶的社團。
     """
     private_id = "private_" + user_id
     if not is_super_admin(user_id):
@@ -1970,19 +1969,20 @@ def managed_group(user_id: str, exclude: str | None = None) -> str | None:
         return clubs[0] if clubs else None
     with db_cursor() as cur:
         chosen = _get_config_text(cur, private_id, "managed_group")
-        if chosen and chosen != exclude:
-            return chosen
+    # 選過的社團如果已經不存在（例如退出群組清掉了），就不再用它
+    known = [g for g in _known_groups() if g != exclude]
+    if chosen in known:
+        return chosen
+    with db_cursor() as cur:
         cur.execute(
-            "SELECT group_id FROM event_ledger WHERE group_id <> %s "
-            "AND group_id NOT IN (SELECT group_id FROM group_links) "
+            "SELECT group_id FROM event_ledger WHERE group_id = ANY(%s) "
             "ORDER BY started_at DESC LIMIT 1",
-            (exclude or "",),
+            (known,),
         )
         row = cur.fetchone()
     if row:
         return row[0]
-    groups = [g for g in _known_groups() if g != exclude]
-    return groups[0] if groups else None
+    return known[0] if known else None
 
 
 def set_managed_group(user_id: str, group_id: str) -> None:
@@ -2074,12 +2074,27 @@ def club_of(chat_id: str) -> str:
     return row[0] if row else chat_id
 
 
+def _has_own_data(cur, chat_id: str) -> bool:
+    """這個群組本身就是社團（有場次、場地、會員、經費或欠款）。"""
+    cur.execute(
+        "SELECT 1 FROM event_ledger WHERE group_id=%(g)s UNION SELECT 1 FROM venues "
+        "WHERE group_id=%(g)s UNION SELECT 1 FROM members WHERE group_id=%(g)s "
+        "UNION SELECT 1 FROM fund_entries WHERE group_id=%(g)s "
+        "UNION SELECT 1 FROM group_links WHERE club_id=%(g)s "
+        "UNION SELECT 1 FROM users WHERE group_id=%(g)s AND (amount > 0 OR count > 0) LIMIT 1",
+        {"g": chat_id},
+    )
+    return cur.fetchone() is not None
+
+
 def link_group(chat_id: str, club_id: str, user_id: str) -> str:
     """把臨時群組綁到社團。回傳 ok / self / active / is_club / has_data。"""
     if chat_id == club_id:
         return "self"
     with db_cursor(transaction=True) as cur:
         _lock_group(cur, club_id)
+        if _get_config_text(cur, chat_id, "finance_club"):
+            return "finance"
         # 已經有自己資料的群組（例如主群組）不能被綁走，否則它的帳會「看不見」
         cur.execute(
             "SELECT 1 FROM event_ledger WHERE group_id=%s UNION SELECT 1 FROM venues "
@@ -2175,6 +2190,10 @@ def clear_group_data(group_id: str) -> None:
     with db_cursor(transaction=True) as cur:
         for table in _GROUP_TABLES:  # 表名是常數
             cur.execute(f"DELETE FROM {table} WHERE group_id=%s", (group_id,))
+        # 指向這個社團的私訊選擇、帳務群組、臨時群組綁定也一起拿掉
+        cur.execute("DELETE FROM config WHERE key IN ('managed_group', 'finance_club') "
+                    "AND value=%s", (group_id,))
+        cur.execute("DELETE FROM group_links WHERE club_id=%s", (group_id,))
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -2303,7 +2322,7 @@ def _group_label(group_id: str) -> str:
     try:
         return line_bot_api.get_group_summary(group_id).group_name
     except Exception:
-        return group_id
+        return f"未知群組…{group_id[-4:]}"  # 機器人已經不在群組裡，查不到名稱
 
 
 def build_all_bills() -> str:
@@ -2516,9 +2535,7 @@ def build_venue_detail(group_id: str, name: str) -> str:
             (group_id,),
         )
         debt_total, debtors = cur.fetchone()
-        cur.execute("SELECT name FROM group_admins WHERE group_id=%s ORDER BY added_at",
-                    (group_id,))
-        admins = [r[0] for r in cur.fetchall()]
+        leader = _get_config_text(cur, group_id, "club_leader")
         cur.execute("SELECT content FROM announcements WHERE group_id=%s", (group_id,))
         announcement = cur.fetchone()
 
@@ -2580,7 +2597,8 @@ def build_venue_detail(group_id: str, name: str) -> str:
         lines += ["", "👥 這個場地只收零打，會員不會自動列入"]
 
     lines += ["", "📋 群組"]
-    lines.append(f"  管理員：{'、'.join(fmt_name(n) for n in admins if n) if admins else '只有你'}")
+    has_admin = leader and leader != ADMIN_ID
+    lines.append(f"  管理員：{fmt_name(get_user_name(leader, group_id)) if has_admin else '只有你'}")
     if announcement:
         preview = announcement[0].replace("\n", " ")
         lines.append(f"  社團公告：已設定（{preview[:15]}{'…' if len(preview) > 15 else ''}）")
@@ -2589,7 +2607,7 @@ def build_venue_detail(group_id: str, name: str) -> str:
     return "\n".join(lines)
 
 
-def build_help_message(is_admin: bool, is_super: bool, is_boss: bool = False,
+def build_help_message(is_admin: bool, is_super: bool,
                        group_id: str = "default") -> str:
     max_n = get_max_per_action(group_id)
     lines = [
@@ -2622,18 +2640,12 @@ def build_help_message(is_admin: bool, is_super: bool, is_boss: bool = False,
             "會員移除 @人：提早移出會員",
             "自動報名 關／開 @人：幫會員設定是否自動列入名單",
             "會員全部移除：移除所有會員（需確認）",
-            "管理員加入 / 管理員移除 @人：管理本群組管理員",
             "活動結束：提早結束活動",
             "活動取消：取消本場並退回所有人的費用（需確認）",
             "設定社團公告（換行輸入內容）：設定公告，新成員加入時會自動顯示",
             "刪除社團公告：清除公告",
-        ]
-    if is_boss or is_super:
-        lines += [
-            "",
-            "【團長指令】",
             "狀態：場地列表與系統狀況；打場地名稱看該場地詳細",
-            "設定團長 @人：交接團長（自己就會卸任）",
+            "設定管理員 @人：交接管理員（每個社團一位，原本的會卸任）",
             "全部清零：社團所有人的帳目歸零（不算收入，需確認）",
             "綁定社團：讓臨時群組共用社團（在臨時群組裡打）",
             "解除綁定：臨時群組不再共用社團資料",
@@ -2646,7 +2658,7 @@ def build_help_message(is_admin: bool, is_super: bool, is_boss: bool = False,
             "【超級管理員指令】",
             "全部帳單：查看所有群組的欠款",
             "退出群組：清除資料並退出（需確認）",
-            "取消團長：讓社團沒有團長",
+            "取消管理員：讓社團沒有管理員",
         ]
     return "\n".join(lines)
 
@@ -3084,7 +3096,10 @@ def _execute_confirmed(command: str, group_id: str, reply_token: str, source_typ
             line_bot_api.leave_room(chat_id)
 
 
-_ENTRY_RE = re.compile(r"^(支出|收入)\s*(\d+)\s*(.*)$")
+# 金額後面緊接著小數點、逗號或「萬」這類單位時不接受，避免「1.5萬」被記成 1 元
+_ENTRY_RE = re.compile(r"^(支出|收入)\s*(\d+)(?![\d.,．，萬千百])(?:元|塊)?\s*(.*)$")
+_THOUSANDS_RE = re.compile(r"(?<=\d)[,，](?=\d{3}(?!\d))")
+MAX_FUND_AMOUNT = 10_000_000
 _REPORT_RE = re.compile(r"^(?:今年)?盈虧(?:統計)?(?:\s*(20\d\d)(?:\s*[/年-]\s*(\d{1,2})\s*月?)?)?$")
 _REMOVED_FINANCE = ("用球", "設定球價", "本場盈虧", "場地費 ")
 
@@ -3157,6 +3172,7 @@ def _handle_finance_command(text: str, user_id: str, reply_token: str, raw: str 
 def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
                      group_id: str | None, can_write: bool) -> bool:
     private = group_id is None
+    text = _THOUSANDS_RE.sub("", text)  # 「1,000」當成 1000
     if private and text.startswith("管理群組"):
         groups = groups_for(user_id)
         arg = text[len("管理群組"):].strip()
@@ -3196,7 +3212,7 @@ def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
         reply(reply_token, "還沒有任何群組的資料，先在群組裡開一次團吧")
         return True
     if text.startswith(write_prefixes) and not can_write:
-        reply(reply_token, "⚠️ 只有團長和管理員可以記帳或改設定")
+        reply(reply_token, "⚠️ 只有管理員可以記帳或改設定")
         return True
     if private and text.startswith(write_prefixes):
         # 私訊可能管好幾個社團：記帳和設定的回覆都標出是哪個社團，避免記錯
@@ -3222,6 +3238,9 @@ def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
         if value is None:
             reply(reply_token, "❌ 格式：設定經費 12000（目前社團手上的錢）")
             return True
+        if abs(value) > MAX_FUND_AMOUNT:
+            reply(reply_token, "❌ 金額太大了，請確認一下")
+            return True
         diff = set_fund(group_id, value, user_id)
         reply(reply_token, f"✅ 社團經費設為 {value:,} 元"
                            + (f"（調整 {_plain_signed(diff)}，不算收支）" if diff else ""))
@@ -3233,6 +3252,9 @@ def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
         if amount <= 0:
             reply(reply_token, "❌ 金額要大於 0")
             return True
+        if amount > MAX_FUND_AMOUNT:
+            reply(reply_token, "❌ 金額太大了，請確認一下")
+            return True
         sign = -1 if match.group(1) == "支出" else 1
         entry_id, category, note = add_fund_entry(group_id, sign * amount, match.group(3).strip(),
                                                   user_id)
@@ -3241,7 +3263,7 @@ def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
                            f"💰 社團經費：{fund_balance(group_id):,} 元")
         return True
     if text.startswith(("支出", "收入")):
-        reply(reply_token, "❌ 格式：收入 35000 補助／支出 900 買球")
+        reply(reply_token, "❌ 格式：收入 35000 補助／支出 900 買球（金額請寫整數，例如 15000）")
         return True
 
     if text.startswith("刪除紀錄"):
@@ -3255,7 +3277,10 @@ def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
         if deleted.restored:
             message += (f"\n↩️ 已恢復 {fmt_name(deleted.restored)} 的帳目"
                         f"（{deleted.count} 次、{deleted.amount:,} 元）")
-        reply(reply_token, message + f"\n💰 社團經費：{fund_balance(group_id):,} 元")
+        message += f"\n💰 社團經費：{fund_balance(group_id):,} 元"
+        if deleted.calibrated:
+            message += "（之後設定過經費，餘額以那次為準）"
+        reply(reply_token, message)
         return True
 
     if text.startswith("設定會費"):
@@ -3308,6 +3333,16 @@ def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
 
 
 # ── 帳務群組 ─────────────────────────────────────────────────────
+_FINANCE_ONLY_COMMANDS = ("設定場地", "刪除場地", "場地列表", "設定會費", "設定經費")
+_CLUB_ONLY_COMMANDS = (
+    "已繳", "季繳加入", "半年繳加入", "年繳加入", "會員移除", "年繳移除", "會員全部移除",
+    "年繳全部移除", "會員名單", "年繳名單", "管理員加入", "管理員移除", "管理員名單",
+    "設定管理員", "取消管理員", "設定團長", "取消團長", "全部清零", "群組帳單", "查帳",
+    "打球+", "活動結束", "活動取消",
+    "出席統計", "我的出席", "解除綁定",
+)
+
+
 def finance_club_of(chat_id: str) -> str | None:
     """這個群組是哪個社團的帳務群組。"""
     with db_cursor() as cur:
@@ -3334,9 +3369,8 @@ def _handle_message(event) -> None:
     source_type = event.source.type
     in_group = source_type in ("group", "room")
 
-    is_admin = is_group_admin(user_id, group_id)
+    is_admin = is_owner(user_id, group_id)  # 超級管理員或這個社團的管理員
     is_super = is_super_admin(user_id)
-    is_boss = is_owner(user_id, group_id)  # 超級管理員或這個社團的團長
 
     # 管理員 @人 +N / -N（要在移除 @ 之前判斷）
     if is_admin and in_group and handle_admin_mention_delta(event, group_id, reply_token):
@@ -3358,12 +3392,12 @@ def _handle_message(event) -> None:
                 _execute_confirmed(command, group_id, reply_token, source_type, chat_id)
         return
 
-    # ── 私訊記帳（超級管理員和團長）──────────────────────────────
+    # ── 私訊記帳（超級管理員和管理員）──────────────────────────────
     if source_type == "user" and (is_super or led_clubs(user_id)) and _handle_finance_command(
             text, user_id, reply_token, event.message.text):
         return
 
-    # ── 帳務群組：群組裡的人都能看，團長和管理員才能記帳 ────────────
+    # ── 帳務群組：群組裡的人都能看，管理員才能記帳 ────────────
     fin_club = finance_club_of(chat_id) if in_group else None
     if fin_club:
         if text == "取消帳務群組":
@@ -3373,10 +3407,20 @@ def _handle_message(event) -> None:
             return
         if _handle_finance_command(text, user_id, reply_token, event.message.text,
                                    group_id=fin_club,
-                                   can_write=is_group_admin(user_id, fin_club)):
+                                   can_write=is_owner(user_id, fin_club)):
+            return
+        if text.startswith(_CLUB_ONLY_COMMANDS):
+            # 帳務群組沒有自己的球友和名單，在這裡做這些事不會動到社團的資料
+            reply(reply_token, f"⚠️ 這是帳務群組，這個指令請到「{_group_label(fin_club)}」群組裡打")
             return
     if text == "設定帳務群組" and in_group and (is_super or led_clubs(user_id)):
         club = managed_group(user_id, exclude=chat_id)
+        with db_cursor() as cur:
+            own_data = _has_own_data(cur, chat_id)
+        if own_data:
+            reply(reply_token, "⚠️ 這個群組本身就是社團（有自己的場次或帳目），不能當帳務群組。\n"
+                               "請另外開一個新群組，在那裡打「設定帳務群組」")
+            return
         if linked or club is None:
             reply(reply_token, "⚠️ 這個群組不能當帳務群組（請用一個新開的群組）")
             return
@@ -3387,7 +3431,7 @@ def _handle_message(event) -> None:
 
     # ── 所有人 ─────────────────────────────────────────────────
     if text in ("幫助", "help"):
-        reply(reply_token, build_help_message(is_admin, is_super, is_boss, group_id))
+        reply(reply_token, build_help_message(is_admin, is_super, group_id))
         return
 
     if text == "查帳":
@@ -3453,35 +3497,37 @@ def _handle_message(event) -> None:
             lines.append(f"  {fmt_name(get_user_name(ADMIN_ID, group_id))}（超級管理員）")
         leader = get_leader(group_id)
         if leader and leader != ADMIN_ID:
-            lines.append(f"  {fmt_name(get_user_name(leader, group_id))}（團長）")
-        for uid, name in get_group_admins(group_id):
-            if uid not in (ADMIN_ID, leader):
-                lines.append(f"  {fmt_name(name or uid[-4:])}")
+            lines.append(f"  {fmt_name(get_user_name(leader, group_id))}（管理員）")
         reply(reply_token, "\n".join(lines))
         return
 
-    # ── 團長交接（超級管理員或現任團長）────────────────────────────
-    if text.startswith("設定團長") and in_group:
-        if not is_boss:
+    # ── 管理員交接（超級管理員或現任管理員）────────────────────────────
+    if text.startswith("設定團長"):
+        text = "設定管理員" + text[4:]  # 舊的說法也接受
+    if text.startswith("設定管理員") and in_group:
+        if not is_admin:
             return
-        targets = collect_targets(event, "設定團長", text, user_id, user_name, group_id)
+        targets = collect_targets(event, "設定管理員", text, user_id, user_name, group_id)
         if len(targets) != 1:
-            reply(reply_token, "❌ 請使用「設定團長 @人」，一次只能指定一位")
+            reply(reply_token, "❌ 請使用「設定管理員 @人」，一次只能指定一位")
             return
         uid, name = targets[0]
+        if is_super_admin(uid):
+            reply(reply_token, f"⚠️ {fmt_name(name)} 已是超級管理員，不用再設定")
+            return
         previous = set_leader(group_id, uid)
         if previous and previous != uid:
-            reply(reply_token, f"✅ 團長已交接給 {fmt_name(name)}"
+            reply(reply_token, f"✅ 管理員已交接給 {fmt_name(name)}"
                                f"（{fmt_name(get_user_name(previous, group_id))} 卸任）")
         else:
-            reply(reply_token, f"✅ {fmt_name(name)} 是「{_group_label(group_id)}」的團長")
+            reply(reply_token, f"✅ {fmt_name(name)} 是「{_group_label(group_id)}」的管理員")
         return
-    if text == "取消團長" and in_group and is_super:
-        reply(reply_token, "✅ 已取消團長" if remove_leader(group_id) else "這個社團目前沒有團長")
+    if text in ("取消管理員", "取消團長") and in_group and is_super:
+        reply(reply_token, "✅ 已取消管理員" if remove_leader(group_id) else "這個社團目前沒有管理員")
         return
 
-    # ── 超級管理員或團長 ─────────────────────────────────────────
-    if is_boss:
+    # ── 超級管理員或社團管理員 ─────────────────────────────────────────
+    if is_admin:
         if text == "狀態":
             reply(reply_token, build_status_message(group_id))
             return
@@ -3508,7 +3554,7 @@ def _handle_message(event) -> None:
                 reply(reply_token, "這個群組沒有綁定任何社團")
             return
 
-    # 綁定臨時群組：超級管理員，或任何社團的團長（綁到自己帶的社團）
+    # 綁定臨時群組：超級管理員，或任何社團的管理員（綁到自己帶的社團）
     if text == "綁定社團" and in_group and (is_super or led_clubs(user_id)):
         club = managed_group(user_id, exclude=chat_id)
         status = link_group(chat_id, club, user_id) if club else "self"
@@ -3519,6 +3565,7 @@ def _handle_message(event) -> None:
             "has_data": "⚠️ 這個群組已經有自己的帳目或紀錄，不能綁定到其他社團。"
                         "綁定只適用於新開的臨時群組。",
             "active": "⚠️ 這個群組還有進行中的活動，請先打「活動結束」再綁定",
+            "finance": "⚠️ 這個群組是帳務群組，不能當臨時群組。要改用途請先打「取消帳務群組」",
             "is_club": "⚠️ 這個群組已經是其他臨時群組綁定的社團，不能再綁到別的社團",
         }
         reply(reply_token, messages[status])
@@ -3537,20 +3584,26 @@ def _handle_message(event) -> None:
             reply(reply_token, request_confirmation(chat_id, user_id, text, prompt=prompt))
             return
 
+    if is_admin and in_group and text.startswith(_FINANCE_ONLY_COMMANDS):
+        reply(reply_token, "⚠️ 這個指令要在帳務群組或私訊機器人打，在這裡打不會生效")
+        return
+
     # ── 群組管理員 ───────────────────────────────────────────────
     if is_admin and _handle_admin_command(event, text, user_id, user_name, group_id,
                                           reply_token, in_group):
         return
 
     # ── 開團、報名、取消 ─────────────────────────────────────────
-    open_match = re.fullmatch(r"打球\+1?(?:\s+(\S+))?", text)
+    # 場地名稱前面沒空格也接受（打球+1光武）；「打球+10」「打球+1+1」不算
+    open_match = re.fullmatch(r"打球\+1?(?:\s+(\S+)|([^\s\d+\-]\S*))?", text)
     if open_match and in_group and should_warn_unlinked(chat_id):
         reply(reply_token, "⚠️ 這個群組還沒綁定社團，開團的帳會記在這個群組自己身上。\n"
-                           "要共用主群組的場地、設定和帳目，請由超級管理員先打「綁定社團」；"
+                           "要共用主群組的場地、設定和帳目，請由管理員先打「綁定社團」；"
                            "確定要獨立使用的話，再打一次「打球+1」就會開團。")
         return
     if open_match:
-        _open_and_reply(group_id, user_id, user_name, open_match.group(1), reply_token, is_admin)
+        _open_and_reply(group_id, user_id, user_name, open_match.group(1) or open_match.group(2),
+                        reply_token, is_admin)
         return
 
     if text in ("今天打球+1", "明天打球+1", "今天打球+", "明天打球+"):
@@ -3598,7 +3651,7 @@ def _open_and_reply(group_id: str, user_id: str, user_name: str, venue_name: str
         opened = datetime.fromtimestamp(result.position, TW).date()
         if is_admin:
             reply(reply_token, request_confirmation(
-                group_id, user_id, "結束並開團", payload=venue_name or "",
+                _chat_for(group_id) or group_id, user_id, "結束並開團", payload=venue_name or "",
                 prompt=f"⚠️ 上一場（{_fmt_day(opened)}開團）還沒結束。\n"
                        "回覆「確認」會先結算上一場（記出席、扣場地費），再開新的一場。"))
         else:
@@ -3741,31 +3794,10 @@ def _handle_admin_command(event, text: str, user_id: str, user_name: str, group_
         reply(reply_token, request_confirmation(_chat_for(group_id) or group_id, user_id, "會員全部移除"))
         return True
 
-    if (text.startswith("管理員加入") or text.startswith("管理員移除")) and in_group:
-        command = text[:5]
-        targets = collect_targets(event, command, text, user_id, user_name, group_id)
-        if not targets:
-            reply(reply_token, f"❌ 請使用「{command} @人」格式（可一次 @多人）")
-            return True
-        done, skipped = [], []
-        for uid, name in targets:
-            if is_super_admin(uid):
-                skipped.append(name)
-            elif command == "管理員加入":
-                add_group_admin(group_id, uid, name, user_id)
-                done.append(name)
-            elif remove_group_admin(group_id, uid):
-                done.append(name)
-            else:
-                skipped.append(name)
-        parts = []
-        if done:
-            action = "設為管理員" if command == "管理員加入" else "移除管理員"
-            parts.append(f"✅ 已將 {', '.join(fmt_name(n) for n in done)} {action}")
-        if skipped:
-            why = "已是超級管理員" if command == "管理員加入" else "不是本群組管理員或無法移除"
-            parts.append(f"⚠️ {', '.join(fmt_name(n) for n in skipped)}：{why}")
-        reply(reply_token, "\n".join(parts))
+    if text.startswith(("管理員加入", "管理員移除")) and in_group:
+        reply(reply_token, "現在每個社團只有一位管理員：\n"
+                           "「設定管理員 @人」交接給他（原本的管理員會卸任）；"
+                           "「取消管理員」只有超級管理員能用")
         return True
 
     return False
@@ -3794,8 +3826,26 @@ def handle_member_joined(event) -> None:
         log.exception("Error while welcoming new members")
 
 
+@handler.add(LeaveEvent)
+def handle_leave(event) -> None:
+    """機器人被移出群組：資料保留，只是不再列在「管理群組」裡。重新加入就恢復。"""
+    try:
+        ensure_schema()
+        with db_cursor() as cur:
+            _set_config(cur, get_group_id(event), "bot_left", "1")
+    except Exception:
+        log.exception("Error while handling leave")
+
+
 @handler.add(JoinEvent)
 def handle_join(event) -> None:
+    try:
+        ensure_schema()
+        with db_cursor() as cur:
+            cur.execute("DELETE FROM config WHERE group_id=%s AND key='bot_left'",
+                        (get_group_id(event),))
+    except Exception:
+        log.exception("Error while handling join")
     _safe_reply(
         event.reply_token,
         "大家好！我是記帳機器人，專門用來管理球場活動報名和記帳。\n\n"

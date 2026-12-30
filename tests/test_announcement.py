@@ -25,7 +25,7 @@ def test_replace_and_delete(say):
 
 
 def test_group_admin_can_set_member_cannot(say):
-    say("U_SUPER", "管理員加入", mentions=["U_A"])
+    say("U_SUPER", "設定管理員", mentions=["U_A"])
     assert say("U_A", "設定社團公告\n幹部設定").startswith("✅")
     assert say("U_C", "設定社團公告\n亂改") == ""
     assert say("U_C", "刪除社團公告") == ""

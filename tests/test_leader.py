@@ -1,4 +1,4 @@
-"""團長：在自己的社團擁有接近超級管理員的權限，只限那個社團。"""
+"""管理員：在自己的社團擁有接近超級管理員的權限，只限那個社團。"""
 import main
 from tests.conftest import GROUP
 from tests.helpers import balance
@@ -14,13 +14,13 @@ def setup_two_clubs(say, clock):
     say("U_C", "打球+1", group_id=HX)  # 獨立社團
     say("U_SUPER", "活動結束", group_id=HX)
     clock.advance(minutes=5)
-    assert say("U_SUPER", "設定團長", mentions=["U_A"]) == "✅ Alice 是「群組G_TEST」的團長"
+    assert say("U_SUPER", "設定管理員", mentions=["U_A"]) == "✅ Alice 是「群組G_TEST」的管理員"
 
 
 def test_assign_and_list(say, clock):
     setup_two_clubs(say, clock)
     names = say("U_C", "管理員名單")
-    assert "社長Willie（超級管理員）" in names and "Alice（團長）" in names
+    assert "社長Willie（超級管理員）" in names and "Alice（管理員）" in names
     assert main.is_leader("U_A", GROUP) and not main.is_leader("U_A", HX)
 
 
@@ -30,14 +30,14 @@ def test_leader_powers_in_own_club(say, clock):
     assert say("U_A", "設定單價 80").startswith("✅ 單價已設定為 80 元")  # 也是管理員
     say("U_B", "打球+1")
     assert say("U_A", "已繳", mentions=["U_B"]).startswith("✅ 已清除 Bobby")
-    assert "團長指令" in say("U_A", "幫助")
+    assert "管理員指令" in say("U_A", "幫助")
 
 
 def test_leader_limits(say, clock):
     setup_two_clubs(say, clock)
     assert say("U_A", "全部帳單") == ""  # 會看到其他社團
     assert say("U_A", "退出群組") == ""  # 會刪掉整個社團
-    assert say("U_A", "取消團長") == ""
+    assert say("U_A", "取消管理員") == ""
     assert say("U_A", "狀態", group_id=HX) == ""  # 別的社團沒有權限
     assert say("U_A", "設定單價 1", group_id=HX) == ""
 
@@ -63,20 +63,20 @@ def test_super_still_sees_both(say, dm, clock):
 
 def test_transfer_leadership(say, clock):
     setup_two_clubs(say, clock)
-    assert say("U_B", "設定團長", mentions=["U_C"]) == ""  # 不是團長不能指定
-    reply = say("U_A", "設定團長", mentions=["U_B"])
-    assert reply == "✅ 團長已交接給 Bobby（Alice 卸任）"
+    assert say("U_B", "設定管理員", mentions=["U_C"]) == ""  # 不是管理員不能指定
+    reply = say("U_A", "設定管理員", mentions=["U_B"])
+    assert reply == "✅ 管理員已交接給 Bobby（Alice 卸任）"
     assert say("U_A", "狀態") == ""  # Alice 卸任
     assert say("U_B", "狀態").startswith("📊")
-    assert say("U_B", "設定團長", mentions=["U_C", "U_D"]).startswith("❌")  # 只能一位
+    assert say("U_B", "設定管理員", mentions=["U_C", "U_D"]).startswith("❌")  # 只能一位
 
 
 def test_super_can_replace_and_remove(say, clock):
     setup_two_clubs(say, clock)
-    assert "Alice 卸任" in say("U_SUPER", "設定團長", mentions=["U_C"])
-    assert say("U_SUPER", "取消團長") == "✅ 已取消團長"
+    assert "Alice 卸任" in say("U_SUPER", "設定管理員", mentions=["U_C"])
+    assert say("U_SUPER", "取消管理員") == "✅ 已取消管理員"
     assert main.get_leader(GROUP) is None
-    assert say("U_SUPER", "取消團長") == "這個社團目前沒有團長"
+    assert say("U_SUPER", "取消管理員") == "這個社團目前沒有管理員"
 
 
 def test_leader_binds_temp_group_to_own_club(say, clock):
@@ -111,8 +111,6 @@ def test_clear_all_balances(say, clock):
     assert say("U_A", "全部清零").startswith("⚠️ 還有進行中的活動")
     say("U_A", "活動結束")
     assert say("U_B", "全部清零") == ""  # 一般人不行
-    say("U_SUPER", "管理員加入", mentions=["U_D"])
-    assert say("U_D", "全部清零") == ""  # 管理員也不行
     prompt = say("U_A", "全部清零")
     assert "共 3 人、180 元" in prompt and "不會記成收入" in prompt
     assert say("U_A", "確認") == "✅ 已把 3 人的帳目清為 0（不算收入，社團經費不變）"

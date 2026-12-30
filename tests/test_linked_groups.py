@@ -13,7 +13,7 @@ def setup_club(say, dm, clock):
     dm("U_SUPER", "設定場地 晴天 場地費1040 零打200")
     dm("U_SUPER", "設定場地 華夏金城 場地費160 零打120 只收零打")
     say("U_SUPER", "年繳加入", mentions=["U_A"])
-    say("U_SUPER", "管理員加入", mentions=["U_D"])
+    say("U_SUPER", "設定管理員", mentions=["U_D"])
     clock.advance(minutes=5)
 
 
@@ -74,7 +74,7 @@ def test_finance_and_attendance_merged(say, dm, clock):
     say("U_C", "打球+1 晴天")
     say("U_SUPER", "活動結束")
     report = dm("U_SUPER", "盈虧")
-    assert "場地費 1,200（2 筆）" in report  # 臨時群組那場 160 + 主群組 1040，都扣社團經費
+    assert "－1,200　場地費（2 筆）" in report  # 臨時群組那場 160 + 主群組 1040，都扣社團經費
     ranking = say("U_C", "出席統計", group_id=TEMP)
     assert "Bobby 1 場" in ranking and "Carol 2 場" in ranking  # 兩個群組合在一起
     status = say("U_SUPER", "狀態")
@@ -166,3 +166,15 @@ def test_clear_all_from_temp_group_clears_club(say, clock):
     assert "共 1 人、60 元" in say("U_SUPER", "全部清零", group_id="G_TEMP")
     assert say("U_SUPER", "確認", group_id="G_TEMP").startswith("✅ 已把 1 人")
     assert balance("U_B") == (0, 0)
+
+
+def test_confirm_new_event_in_temp_group(say, clock):
+    say("U_B", "打球+1")
+    say("U_SUPER", "活動結束")
+    say("U_SUPER", "綁定社團", group_id="G_TEMP")
+    clock.advance(minutes=5)
+    say("U_B", "打球+1", group_id="G_TEMP")
+    clock.advance(minutes=5)
+    assert "確認" in say("U_SUPER", "打球+1", group_id="G_TEMP")
+    assert say("U_SUPER", "確認") == ""  # 在主群組回確認無效
+    assert say("U_SUPER", "確認", group_id="G_TEMP").startswith("🏸 開團囉")

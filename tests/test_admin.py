@@ -16,7 +16,7 @@ def test_paid_with_self_and_mentions(say):
 
 def test_paid_can_target_super_admin(say):
     say("U_SUPER", "打球+1")
-    say("U_SUPER", "管理員加入", mentions=["U_A"])
+    say("U_SUPER", "設定管理員", mentions=["U_A"])
     assert "社長Willie" in say("U_A", "已繳", mentions=["U_SUPER"])
     assert balance("U_SUPER") == (0, 0)
 
@@ -49,7 +49,7 @@ def test_status(say, dm, clock):
     clock.advance(minutes=5)
     dm("U_SUPER", "設定場地 晴天 場地費1040 零打200")
     dm("U_SUPER", "設定會費 年繳 7000")
-    say("U_SUPER", "管理員加入", mentions=["U_A"])
+    say("U_SUPER", "設定管理員", mentions=["U_A"])
     say("U_SUPER", "年繳加入", mentions=["U_A", "U_B"])
     say("U_SUPER", "設定社團公告\n每週二 20:00 晴天羽球館")
     say("U_B", "自動報名 關")
@@ -87,7 +87,7 @@ def test_status(say, dm, clock):
     other = say("U_SUPER", "未指定場地")
     assert other.startswith("🏟 未指定場地") and "目前進行中的是「晴天」" in other
     assert say("U_SUPER", "火星") == ""  # 不是場地名稱就不回應
-    assert say("U_A", "晴天") == ""  # 其他人不行
+    assert say("U_B", "晴天") == ""  # 其他人不行
 
 
 def test_venue_detail_cash_only_venue(say, dm, clock):
@@ -109,7 +109,7 @@ def test_status_ping_warning_and_private(say, dm, clock):
     clock.advance(hours=1)
     assert "超過 30 分鐘沒有 ping" in say("U_SUPER", "狀態")
     assert dm("U_SUPER", "狀態").startswith("📊 系統狀態（群組G_TEST）")  # 私訊也能看
-    assert say("U_A", "狀態") == ""  # 其他人不行
+    assert say("U_B", "狀態") == ""  # 其他人不行
 
 
 def test_private_group_settings(say, dm):
@@ -133,30 +133,54 @@ def test_non_admin_cannot_use_admin_commands(say):
     say("U_A", "打球+1")
     for command in ("設定單價 10", "已繳 我", "年繳加入 我", "會員全部移除", "活動結束"):
         assert say("U_A", command) == "", command
-    assert say("U_A", "管理員加入", mentions=["U_B"]) == ""
+    assert say("U_A", "設定管理員", mentions=["U_B"]) == ""
     assert main.get_price(GROUP) == 60
 
 
-def test_group_admin_chain(say):
-    assert say("U_SUPER", "管理員加入", mentions=["U_A"]) == "✅ 已將 Alice 設為管理員"
-    assert say("U_A", "管理員加入", mentions=["U_B"]) == "✅ 已將 Bobby 設為管理員"
-    assert say("U_B", "設定單價 70").startswith("✅ 單價已設定為 70 元")
-    names = say("U_C", "管理員名單")
-    assert "社長Willie（超級管理員）" in names and "Alice" in names and "Bobby" in names
-    assert say("U_B", "管理員移除", mentions=["U_A"]) == "✅ 已將 Alice 移除管理員"
+def test_only_one_admin_per_club(say):
+    assert say("U_SUPER", "設定管理員", mentions=["U_A"]) == "✅ Alice 是「群組G_TEST」的管理員"
+    assert say("U_A", "設定單價 70").startswith("✅ 單價已設定為 70 元")
+    assert say("U_A", "設定管理員", mentions=["U_B"]) == "✅ 管理員已交接給 Bobby（Alice 卸任）"
     assert say("U_A", "設定單價 10") == ""
-    assert "無法移除" in say("U_B", "管理員移除", mentions=["U_SUPER"])
+    names = say("U_C", "管理員名單")
+    assert names == "👑 管理員名單：\n  社長Willie（超級管理員）\n  Bobby（管理員）"
+    for old in ("管理員加入", "管理員移除"):  # 舊指令只提示，不會誤動
+        assert "只有一位管理員" in say("U_B", old, mentions=["U_A"])
+        assert say("U_A", old, mentions=["U_A"]) == ""
+    assert main.get_leader(GROUP) == "U_B"
+
+
+def _seed_old_admins(rows):
+    with main.db_cursor() as cur:
+        cur.execute("DELETE FROM config WHERE key IN ('admins_merged', 'club_leader')")
+        for gid, uid in rows:
+            cur.execute("INSERT INTO group_admins (group_id, user_id, name) VALUES (%s, %s, 'x')",
+                        (gid, uid))
+
+
+def test_old_admins_are_merged_once(say):
+    _seed_old_admins([("G1", "U_A"), ("G1", "U_SUPER"), ("G2", "U_A"), ("G2", "U_B"), ("G3", "U_C")])
+    main.set_leader("G3", "U_D")
+    main._schema_ready = False
+    assert main.init_tables()
+    assert main.get_leader("G1") == "U_A"  # 只有一位：直接擔任
+    assert main.get_leader("G2") is None  # 好幾位：不自動選
+    assert main.get_leader("G3") == "U_D"  # 已經有團長：照舊
+    main.remove_leader("G1")
+    main._schema_ready = False
+    assert main.init_tables()
+    assert main.get_leader("G1") is None  # 取消後，重新啟動不會又冒出來
 
 
 def test_group_admin_is_per_group(say):
-    say("U_SUPER", "管理員加入", mentions=["U_A"])
+    say("U_SUPER", "設定管理員", mentions=["U_A"])
     assert say("U_A", "設定單價 70", group_id="G_OTHER") == ""
 
 
 def test_high_risk_commands_super_only(say):
-    say("U_SUPER", "管理員加入", mentions=["U_A"])
+    say("U_SUPER", "設定管理員", mentions=["U_A"])
     say("U_B", "打球+1")
-    for command in ("全部帳單", "退出群組", "狀態"):
+    for command in ("全部帳單", "退出群組", "取消管理員"):
         assert say("U_A", command) == "", command
     assert balance("U_B") == (1, 60)
 
@@ -171,7 +195,7 @@ def test_reset_all_removed(say):
 
 
 def test_confirmation_only_by_requester_and_once(say):
-    say("U_SUPER", "管理員加入", mentions=["U_A"])
+    say("U_SUPER", "設定管理員", mentions=["U_A"])
     say("U_SUPER", "年繳加入", mentions=["U_C"])
     assert say("U_SUPER", "會員全部移除").startswith("⚠️ 確定要「會員全部移除」嗎？")
     assert say("U_A", "確認") == ""  # 別人回確認無效
@@ -202,7 +226,7 @@ def test_leave_group_after_confirmation(say, line):
 # ── 幫助 ──────────────────────────────────────────────────────────
 
 def test_help_by_role(say):
-    say("U_SUPER", "管理員加入", mentions=["U_A"])
+    say("U_SUPER", "設定管理員", mentions=["U_A"])
     member, admin, sup = say("U_C", "幫助"), say("U_A", "幫助"), say("U_SUPER", "幫助")
     assert "管理員指令" not in member and "打球+1" in member
     assert "管理員指令" in admin and "超級管理員指令" not in admin
@@ -219,8 +243,8 @@ def test_removed_commands_do_nothing(say):
 def test_command_format_errors(say):
     assert say("U_SUPER", "季繳加入").startswith("❌ 請使用「季繳加入 @人」")
     assert say("U_SUPER", "會員移除").startswith("❌ 請使用「會員移除 @人」")
-    assert say("U_SUPER", "管理員加入").startswith("❌ 請使用「管理員加入 @人」")
-    assert "已是超級管理員" in say("U_SUPER", "管理員加入", mentions=["U_SUPER"])
+    assert say("U_SUPER", "設定管理員").startswith("❌ 請使用「設定管理員 @人」")
+    assert "已是超級管理員" in say("U_SUPER", "設定管理員", mentions=["U_SUPER"])
 
 
 def test_empty_states(say):
