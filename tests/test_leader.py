@@ -85,6 +85,8 @@ def test_leader_binds_temp_group_to_own_club(say, clock):
     assert reply.startswith("✅ 這個群組已綁定到「群組G_TEST」")
     say("U_B", "打球+1", group_id="G_TEMP")
     assert balance("U_B") == (1, 60)
+    assert "進行中" in say("U_A", "解除綁定", group_id="G_TEMP")
+    say("U_A", "活動結束", group_id="G_TEMP")
     assert say("U_A", "解除綁定", group_id="G_TEMP").startswith("✅ 已解除綁定")
 
 

@@ -58,6 +58,7 @@ NO_EXPIRY = 2_147_483_647
 DEFAULT_MAX_PER_ACTION = 10
 PROFILE_REFRESH_SECONDS = 86400
 WAITLIST_SIZE = 2
+MAX_FUND_AMOUNT = 10_000_000  # 金額和設定值的上限，擋掉打錯的數字
 ANNOUNCEMENT_MAX_LENGTH = 4800  # LINE 單則訊息上限 5000 字，留空間給標題
 CONFIRM_SECONDS = 60
 REMIND_DAYS_BEFORE = 7
@@ -230,9 +231,14 @@ def db_cursor(transaction: bool = False) -> Iterator:
         log.error("Database error: %s", e)
         raise DatabaseUnavailable(str(e)) from e
     finally:
-        if conn is not None:
-            pool.putconn(conn, close=bool(conn.closed))
-        _conn_slots.release()
+        try:
+            if conn is not None:
+                pool.putconn(conn, close=bool(conn.closed))
+        except psycopg2.Error:
+            # 連線池剛好被重建：這條連線直接關掉，名額一定要還（否則漏光後會一直「忙碌中」）
+            conn.close()
+        finally:
+            _conn_slots.release()
 
 
 def _lock_group(cur, group_id: str) -> None:
@@ -677,10 +683,10 @@ def get_user_name(user_id: str, group_id: str) -> str:
 def get_user_by_name(name: str, group_id: str) -> str | None:
     with db_cursor() as cur:
         cur.execute(
-            "SELECT user_id FROM users WHERE name=%s AND group_id=%s", (name, group_id)
+            "SELECT user_id FROM users WHERE name=%s AND group_id=%s LIMIT 2", (name, group_id)
         )
-        row = cur.fetchone()
-    return row[0] if row else None
+        rows = cur.fetchall()
+    return rows[0][0] if len(rows) == 1 else None  # 同名的分不出是誰，要用 @
 
 
 def fetch_profile_name(user_id: str, group_id: str) -> str | None:
@@ -1282,11 +1288,13 @@ def remove_signup(group_id: str, user_id: str, n: int, chat: str | None = None) 
         price = active[1]
         limit = _get_config_int(cur, group_id, "signup_limit", DEFAULT_SIGNUP_LIMIT)
         cur.execute(
-            "SELECT count, member_slot, trial_slot FROM signups WHERE user_id=%s AND group_id=%s",
+            "SELECT count, member_slot, trial_slot, trial_consumed FROM signups "
+            "WHERE user_id=%s AND group_id=%s",
             (user_id, ek),
         )
         row = cur.fetchone()
-        current, slot, trial = (row[0] or 0, row[1], row[2]) if row else (0, False, False)
+        current, slot, trial, consumed = (
+            (row[0] or 0, row[1], row[2], row[3]) if row else (0, False, False, False))
         if current == 0:
             cur.execute(
                 "DELETE FROM waitlist WHERE group_id=%s AND user_id=%s", (ek, user_id)
@@ -1310,8 +1318,8 @@ def remove_signup(group_id: str, user_id: str, n: int, chat: str | None = None) 
         free = slot or trial
         paid = _paid_units(new, free) - _paid_units(current, free)
         _charge(cur, user_id, group_id, "", -n, paid * price)
-        if new == 0 and trial:
-            # 用了第一次免費後又取消：資格退回
+        if new == 0 and consumed and not slot:
+            # 第一次報名後又取消（包括管理員代報的）：第一次免費的資格退回
             cur.execute(
                 "UPDATE users SET trial_state='eligible' WHERE user_id=%s AND group_id=%s",
                 (user_id, group_id),
@@ -1343,6 +1351,14 @@ def set_signup_limit(group_id: str, limit: int) -> LimitResult:
             if active:
                 promoted += _promote_waitlist(cur, group_id, active[1], limit, ek)
         return LimitResult("ok", members=members, promoted=promoted)
+
+
+def club_has_active_event(group_id: str) -> bool:
+    """社團或它的臨時群組有沒有進行中的活動。"""
+    with db_cursor() as cur:
+        cur.execute("SELECT 1 FROM events WHERE COALESCE(club_id, group_id)=%s "
+                    "AND expires_at > %s LIMIT 1", (group_id, now_ts()))
+        return cur.fetchone() is not None
 
 
 def is_event_active(group_id: str, chat: str | None = None) -> bool:
@@ -1729,6 +1745,14 @@ class DeletedEntry:
     calibrated: bool = False  # 之後有「設定經費」：餘額以那次設定為準，不變
 
 
+def _absorb_into_calibration(cur, group_id: str, entry_id: int, amount: int) -> bool:
+    """刪掉的紀錄之後如果有「設定經費」，把差額併進那次調整，餘額不變。"""
+    cur.execute("UPDATE fund_entries SET amount=amount+%s WHERE id = ("
+                "SELECT id FROM fund_entries WHERE group_id=%s AND category=%s AND id > %s "
+                "ORDER BY id LIMIT 1)", (amount, group_id, ADJUST, entry_id))
+    return cur.rowcount > 0
+
+
 def delete_fund_entry(group_id: str, entry_id: int) -> DeletedEntry | None:
     """刪掉一筆。如果是「已繳」記的零打收入，把那個人的次數和欠款恢復。"""
     with db_cursor(transaction=True) as cur:
@@ -1742,10 +1766,7 @@ def delete_fund_entry(group_id: str, entry_id: int) -> DeletedEntry | None:
         day, amount, category, note, ref_user, ref_count = row
         deleted = DeletedEntry(day, amount, category, note)
         # 之後又「設定經費」過的話，餘額以那次的實際金額為準：把差額併進那次調整
-        cur.execute("UPDATE fund_entries SET amount=amount+%s WHERE id = ("
-                    "SELECT id FROM fund_entries WHERE group_id=%s AND category=%s AND id > %s "
-                    "ORDER BY id LIMIT 1)", (amount, group_id, ADJUST, entry_id))
-        deleted.calibrated = cur.rowcount > 0
+        deleted.calibrated = _absorb_into_calibration(cur, group_id, entry_id, amount)
         if category == "零打" and ref_user and amount > 0:
             cur.execute("UPDATE users SET count=count+%s, amount=amount+%s "
                         "WHERE user_id=%s AND group_id=%s RETURNING name",
@@ -1761,11 +1782,14 @@ def _revert_member_fee_today(cur, group_id: str, user_id: str) -> int:
     cur.execute(
         "DELETE FROM fund_entries WHERE id = (SELECT id FROM fund_entries WHERE group_id=%s "
         "AND ref_user=%s AND category='會費' AND entry_date=%s ORDER BY id DESC LIMIT 1) "
-        "RETURNING amount",
+        "RETURNING amount, id",
         (group_id, user_id, today_tw()),
     )
     row = cur.fetchone()
-    return row[0] if row else 0
+    if not row:
+        return 0
+    _absorb_into_calibration(cur, group_id, row[1], row[0])
+    return row[0]
 
 
 def _charge_court_fee(cur, group_id: str, chat: str | None = None) -> bool:
@@ -2861,6 +2885,30 @@ def parse_delta(text: str, sign: str) -> int:
         return 0
 
 
+def _utf16_index(text: str, units: int) -> int:
+    """UTF-16 的位置換算成 Python 字串的位置（表情符號在 UTF-16 算 2 個字）。"""
+    return len(text.encode("utf-16-le")[:units * 2].decode("utf-16-le", "ignore"))
+
+
+def _mention_span(raw: str, m) -> tuple[int, int] | None:
+    """@某人 在訊息裡的起訖位置。LINE 用 UTF-16 計算字數，名字有表情符號時要換算。"""
+    index, length = getattr(m, "index", None), getattr(m, "length", None)
+    if index is None or not length:
+        return None
+    utf16 = (_utf16_index(raw, index), _utf16_index(raw, index + length))
+    for start, end in (utf16, (index, index + length)):
+        if raw[start:start + 1] == "@" and (end >= len(raw) or raw[end] in " \n\t\u3000+-@"):
+            return start, end
+    return utf16
+
+
+def _mention_spans(event, raw: str) -> list[tuple[int, int]]:
+    """所有 @ 的位置，由後往前排（依序刪掉不會影響前面的位置）。"""
+    mention = getattr(event.message, "mention", None)
+    spans = [_mention_span(raw, m) for m in (getattr(mention, "mentionees", None) or [])]
+    return sorted((s for s in spans if s), reverse=True)
+
+
 def _mentionees(event) -> list:
     mention = getattr(event.message, "mention", None)
     if not mention or not getattr(mention, "mentionees", None):
@@ -2874,15 +2922,8 @@ def _mentionees(event) -> list:
 
 def strip_mentions(event, text: str) -> str:
     """移除訊息裡的 @提及，只留下指令文字。text 必須是原始訊息（index 才對得上）。"""
-    mention = getattr(event.message, "mention", None)
-    if mention and getattr(mention, "mentionees", None):
-        spans = sorted(
-            (m for m in mention.mentionees
-             if getattr(m, "index", None) is not None and getattr(m, "length", None)),
-            key=lambda m: m.index, reverse=True,
-        )
-        for m in spans:
-            text = text[:m.index] + text[m.index + m.length:]
+    for start, end in _mention_spans(event, text):
+        text = text[:start] + text[end:]
     text = re.sub(r"@[^\s@]+", "", text)
     return re.sub(r"\s+", " ", text).strip()
 
@@ -2954,9 +2995,8 @@ def handle_admin_mention_delta(event, group_id: str, reply_token: str) -> bool:
     target = targets[0]
     raw = event.message.text
     rest = raw
-    for m in sorted(targets, key=lambda m: getattr(m, "index", 0) or 0, reverse=True):
-        if getattr(m, "index", None) is not None and getattr(m, "length", None):
-            rest = rest[:m.index] + rest[m.index + m.length:]
+    for start, end in _mention_spans(event, raw):
+        rest = rest[:start] + rest[end:]
     rest = rest.strip()
     if not rest.startswith(("+", "-")):
         return False
@@ -2965,9 +3005,14 @@ def handle_admin_mention_delta(event, group_id: str, reply_token: str) -> bool:
     if n <= 0:
         return False
 
+    if len({m.user_id for m in targets}) > 1:
+        reply(reply_token, "⚠️ 一次只能幫一個人 +／-，請分開打")
+        return True
+
     fallback = ""
-    if getattr(target, "index", None) is not None and getattr(target, "length", None):
-        fallback = raw[target.index:target.index + target.length].lstrip("@").strip()
+    span = _mention_span(raw, target)
+    if span:
+        fallback = raw[span[0]:span[1]].lstrip("@").strip()
     target_name = refresh_user_name(target.user_id, group_id, fallback)
 
     if sign == "+":
@@ -2981,9 +3026,10 @@ def handle_admin_mention_delta(event, group_id: str, reply_token: str) -> bool:
 
 def _parse_int_arg(text: str) -> int | None:
     try:
-        return int(text.split()[-1])
+        value = int(text.split()[-1])
     except (ValueError, IndexError):
         return None
+    return value if abs(value) <= MAX_FUND_AMOUNT else None  # 太大的數字會讓資料庫出錯
 
 
 # ── 二次確認 ───────────────────────────────────────────────────────
@@ -3061,6 +3107,7 @@ def handle_message(event) -> None:
             return
         chat = get_group_id(event)
         _request.chat, _request.club = chat, club_of(chat)
+        _mark_bot_present(chat)
         _handle_message(event)
     except DatabaseUnavailable as e:
         log.error("DB unavailable while handling message: %s", e)
@@ -3070,6 +3117,12 @@ def handle_message(event) -> None:
         _safe_reply(reply_token, "❌ 發生錯誤，請稍後再試")
     finally:
         _request.chat = _request.club = None
+
+
+def _mark_bot_present(chat_id: str) -> None:
+    """收得到這個群組的訊息，就代表機器人還在（或又回來了）。"""
+    with db_cursor() as cur:
+        cur.execute("DELETE FROM config WHERE group_id=%s AND key='bot_left'", (chat_id,))
 
 
 def _safe_reply(reply_token: str, text: str) -> None:
@@ -3094,8 +3147,8 @@ def _execute_confirmed(command: str, group_id: str, reply_token: str, source_typ
             text += "\n" + " ".join("{" + key + "}" for key in mentions)
         reply(reply_token, Msg(text, mentions))
     elif command == "全部清零":
-        if is_event_active(group_id):
-            reply(reply_token, "⚠️ 還有進行中的活動，請先打「活動結束」再清零")
+        if club_has_active_event(group_id):
+            reply(reply_token, "⚠️ 還有進行中的活動（包含臨時群組），請先打「活動結束」再清零")
             return
         count = clear_all_balances(group_id)
         reply(reply_token, f"✅ 已把 {count} 人的帳目清為 0（不算收入，社團經費不變）"
@@ -3124,7 +3177,6 @@ def _execute_confirmed(command: str, group_id: str, reply_token: str, source_typ
 # 金額後面緊接著小數點、逗號或「萬」這類單位時不接受，避免「1.5萬」被記成 1 元
 _ENTRY_RE = re.compile(r"^(支出|收入)\s*(\d+)(?![\d.,．，萬千百])(?:元|塊)?\s*(.*)$")
 _THOUSANDS_RE = re.compile(r"(?<=\d)[,，](?=\d{3}(?!\d))")
-MAX_FUND_AMOUNT = 10_000_000
 _REPORT_RE = re.compile(r"^(?:今年)?盈虧(?:統計)?(?:\s*(20\d\d)(?:\s*[/年-]\s*(\d{1,2})\s*月?)?)?$")
 _REMOVED_FINANCE = ("用球", "設定球價", "本場盈虧", "場地費 ")
 
@@ -3263,9 +3315,6 @@ def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
         if value is None:
             reply(reply_token, "❌ 格式：設定經費 12000（目前社團手上的錢）")
             return True
-        if abs(value) > MAX_FUND_AMOUNT:
-            reply(reply_token, "❌ 金額太大了，請確認一下")
-            return True
         diff = set_fund(group_id, value, user_id)
         reply(reply_token, f"✅ 社團經費設為 {value:,} 元"
                            + (f"（調整 {_plain_signed(diff)}，不算收支）" if diff else ""))
@@ -3311,7 +3360,7 @@ def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
     if text.startswith("設定會費"):
         parts = text.split()
         plan = parts[1] if len(parts) == 3 else ""
-        if plan not in PLAN_FEE_KEYS or not parts[2].isdigit():
+        if plan not in PLAN_FEE_KEYS or not parts[2].isdigit() or int(parts[2]) > MAX_FUND_AMOUNT:
             reply(reply_token, "❌ 格式：設定會費 年繳 7000（方案：年繳、半年繳、季繳）")
             return True
         set_plan_fee(group_id, plan, int(parts[2]))
@@ -3324,11 +3373,17 @@ def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
             reply(reply_token, "❌ 格式：設定場地 晴天 場地費1040 零打200")
             return True
         name, rest = parts[1], " ".join(parts[2:])
+        if name.startswith(("場地費", "零打", "只收零打", "會員免費")):
+            reply(reply_token, "❌ 少了場地名稱，格式：設定場地 晴天 場地費1040 零打200")
+            return True
 
         def num(label: str) -> int | None:
             found = re.search(label + r"\s*(\d+)", rest)
             return int(found.group(1)) if found else None
 
+        if max(num("場地費") or 0, num("零打") or 0) > MAX_FUND_AMOUNT:
+            reply(reply_token, "❌ 金額太大了，請確認一下")
+            return True
         members_included = (False if "只收零打" in rest else True if "會員免費" in rest else None)
         venue = save_venue(group_id, name, court_fee=num("場地費"), casual_price=num("零打"),
                            members_included=members_included)
@@ -3567,8 +3622,8 @@ def _handle_message(event) -> None:
             reply(reply_token, build_venue_detail(group_id, venue_name))
             return
         if text == "全部清零" and in_group:
-            if is_event_active(group_id):
-                reply(reply_token, "⚠️ 還有進行中的活動，請先打「活動結束」再清零")
+            if club_has_active_event(group_id):
+                reply(reply_token, "⚠️ 還有進行中的活動（包含臨時群組），請先打「活動結束」再清零")
                 return
             people, total = _clear_all_balances_summary(group_id)
             if not people:
@@ -3579,6 +3634,9 @@ def _handle_message(event) -> None:
             reply(reply_token, request_confirmation(chat_id, user_id, text, prompt=prompt))
             return
         if text == "解除綁定" and in_group:
+            if linked and is_event_active(group_id):
+                reply(reply_token, "⚠️ 這個群組還有進行中的活動，請先打「活動結束」或「活動取消」")
+                return
             if linked and unlink_group(chat_id):
                 reply(reply_token, f"✅ 已解除綁定，這個群組之後不再共用「{_group_label(group_id)}」的資料")
             else:
@@ -3616,6 +3674,9 @@ def _handle_message(event) -> None:
             return
         if text == "退出群組" and in_group:
             prompt = None
+            if linked and is_event_active(group_id):
+                reply(reply_token, "⚠️ 這個群組還有進行中的活動，請先打「活動結束」或「活動取消」")
+                return
             if linked:
                 prompt = ("⚠️ 確定要讓機器人離開這個臨時群組嗎？會解除綁定，"
                           f"「{_group_label(group_id)}」的帳目與紀錄都會保留。")
@@ -3632,6 +3693,9 @@ def _handle_message(event) -> None:
         return
 
     # ── 開團、報名、取消 ─────────────────────────────────────────
+    if not in_group and text.startswith(("打球+", "今天打球+", "明天打球+", "+", "-")):
+        reply(reply_token, "開團和報名請到球友群組裡打，在這裡打不會算")
+        return
     # 場地名稱前面沒空格也接受（打球+1光武）；「打球+10」「打球+1+1」不算
     open_match = re.fullmatch(r"打球\+1?(?:\s+(\S+)|([^\s\d+\-]\S*))?", text)
     if open_match and in_group and should_warn_unlinked(chat_id):
@@ -3822,7 +3886,7 @@ def _handle_admin_command(event, text: str, user_id: str, user_name: str, group_
         if removed:
             lines.append(f"✅ 已將 {', '.join(fmt_name(n) for n in removed)} 移出會員")
         if reverted:
-            lines.append(f"↩️ 今天記的會費 {reverted:,} 元已從社團經費扣回（視為加錯）")
+            lines.append(f"↩️ 今天記的會費 {reverted:,} 元已取消（視為加錯）")
         if missing:
             lines.append(f"⚠️ {', '.join(fmt_name(n) for n in missing)} 不是會員")
         reply(reply_token, "\n".join(lines))
@@ -3879,9 +3943,7 @@ def handle_leave(event) -> None:
 def handle_join(event) -> None:
     try:
         ensure_schema()
-        with db_cursor() as cur:
-            cur.execute("DELETE FROM config WHERE group_id=%s AND key='bot_left'",
-                        (get_group_id(event),))
+        _mark_bot_present(get_group_id(event))
     except Exception:
         log.exception("Error while handling join")
     _safe_reply(

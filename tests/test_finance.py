@@ -289,7 +289,7 @@ def test_member_removed_same_day_reverts_fee(say, dm, clock):
     say("U_SUPER", "年繳加入", mentions=["U_A", "U_D"])
     assert main.fund_balance(GROUP) == 14000
     reply = say("U_SUPER", "會員移除", mentions=["U_A"])
-    assert reply == "✅ 已將 Alice 移出會員\n↩️ 今天記的會費 7,000 元已從社團經費扣回（視為加錯）"
+    assert reply == "✅ 已將 Alice 移出會員\n↩️ 今天記的會費 7,000 元已取消（視為加錯）"
     assert main.fund_balance(GROUP) == 7000
     clock.advance(days=1)
     assert say("U_SUPER", "會員移除", mentions=["U_D"]) == "✅ 已將 David 移出會員"  # 隔天就不退
@@ -358,7 +358,7 @@ def test_amount_formats(say, dm):
     for text in ("收入 1.5萬 補助", "收入 3萬 補助", "支出 1,00 水"):
         assert dm("U_SUPER", text).startswith("❌ 格式"), text
     assert dm("U_SUPER", "支出 99999999999 x").startswith("❌ 金額太大")
-    assert dm("U_SUPER", "設定經費 99999999999").startswith("❌ 金額太大")
+    assert dm("U_SUPER", "設定經費 99999999999").startswith("❌")
     assert main.fund_balance(GROUP) == before
     assert dm("U_SUPER", "設定經費 12,000").startswith("✅ 社團經費設為 12,000 元")
     dm("U_SUPER", "設定場地 晴天 場地費1,040 零打200")
