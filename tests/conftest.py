@@ -168,9 +168,15 @@ def say(db, line):
 
 @pytest.fixture
 def dm(say):
-    """模擬私訊機器人，回傳機器人的回覆。"""
-    def _dm(user_id: str, text: str) -> str:
-        return say(user_id, text, group_id=None)
+    """模擬私訊機器人，回傳機器人的回覆。
+
+    私訊記帳的回覆開頭會標社團（［群組G_TEST］），這裡預設拿掉；raw=True 保留原樣。
+    """
+    def _dm(user_id: str, text: str, raw: bool = False) -> str:
+        result = say(user_id, text, group_id=None)
+        if not raw and result.startswith("［"):
+            result = result.split("］", 1)[1]
+        return result
     return _dm
 
 

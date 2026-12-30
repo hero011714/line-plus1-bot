@@ -102,3 +102,21 @@ def test_old_global_max_per_action_still_applies(say, db, clock):
         main._set_config(cur, "default", "max_per_action", 2)
     say("U_B", "打球+1")
     assert say("U_C", "+3") == "⚠️ 單次最多 +2 次"
+
+
+def test_clear_all_balances(say, clock):
+    setup_two_clubs(say, clock)  # Carol 在兩個社團都有帳
+    say("U_B", "打球+1")
+    say("U_A", "+1")
+    assert say("U_A", "全部清零").startswith("⚠️ 還有進行中的活動")
+    say("U_A", "活動結束")
+    assert say("U_B", "全部清零") == ""  # 一般人不行
+    say("U_SUPER", "管理員加入", mentions=["U_D"])
+    assert say("U_D", "全部清零") == ""  # 管理員也不行
+    prompt = say("U_A", "全部清零")
+    assert "共 3 人、180 元" in prompt and "不會記成收入" in prompt
+    assert say("U_A", "確認") == "✅ 已把 3 人的帳目清為 0（不算收入，社團經費不變）"
+    assert balance("U_B") == (0, 0) and balance("U_C") == (0, 0)
+    assert balance("U_C", HX)[0] == 1  # 別的社團不受影響
+    assert main.fund_balance(GROUP) == 0
+    assert say("U_SUPER", "全部清零") == "目前沒有人有帳目"

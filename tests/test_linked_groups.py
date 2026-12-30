@@ -157,3 +157,12 @@ def test_managed_group_list_excludes_temp_groups(say, dm, clock):
     listing = dm("U_SUPER", "管理群組")
     assert "群組G_TEST" in listing and "G_TEMP" not in listing
     assert main.managed_group("U_SUPER") == GROUP
+
+
+def test_clear_all_from_temp_group_clears_club(say, clock):
+    say("U_B", "打球+1")
+    say("U_SUPER", "活動結束")
+    say("U_SUPER", "綁定社團", group_id="G_TEMP")
+    assert "共 1 人、60 元" in say("U_SUPER", "全部清零", group_id="G_TEMP")
+    assert say("U_SUPER", "確認", group_id="G_TEMP").startswith("✅ 已把 1 人")
+    assert balance("U_B") == (0, 0)

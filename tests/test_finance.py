@@ -231,3 +231,65 @@ def test_open_requires_venue_name_when_last_one_unknown(say, dm, clock):
     assert dm("U_SUPER", "刪除場地 平價") == "✅ 已刪除場地「平價」"  # 不是上次的場地，不提醒
     clock.advance(minutes=5)
     assert say("U_B", "打球+1").startswith("🏸 開團囉！")  # 沒有任何場地：照舊直接開團
+
+
+def test_private_replies_name_the_club(say, dm, clock):
+    say("U_B", "打球+1")
+    say("U_SUPER", "活動結束")
+    clock.advance(minutes=5)
+    say("U_B", "打球+1", group_id="G_OTHER")
+    say("U_B", "打球+1", group_id="G_OTHER")
+    assert dm("U_SUPER", "收入 100 贊助", raw=True).startswith("［群組G_OTHER］✅ #")
+    assert dm("U_SUPER", "設定單價 80", raw=True).startswith("［群組G_OTHER］✅")
+    assert dm("U_SUPER", "經費", raw=True).startswith("💰 群組G_OTHER")  # 本來就有名稱
+    assert say("U_SUPER", "收入 100 贊助", group_id=FIN) == ""  # 不是帳務群組
+    say("U_SUPER", "設定帳務群組", group_id=FIN)
+    assert say("U_SUPER", "收入 100 贊助", group_id=FIN).startswith("✅ #")  # 帳務群組不用標
+    # 後面的回覆不會殘留標示
+    assert not dm("U_SUPER", "經費", raw=True).startswith("［")
+
+
+def test_end_without_venue_warns(say, dm, clock):
+    say("U_B", "打球+1")
+    assert say("U_SUPER", "活動結束") == "✅ 活動已結束"  # 社團沒有設場地：不提醒
+    dm("U_SUPER", "設定場地 晴天 場地費1040 零打200")
+    clock.advance(minutes=5)
+    say("U_B", "打球+1 晴天")
+    dm("U_SUPER", "刪除場地 晴天")
+    dm("U_SUPER", "設定場地 平價 場地費160 零打120")
+    reply = say("U_SUPER", "活動結束")
+    assert reply.startswith("✅ 活動已結束\n⚠️ 這場沒有指定場地，沒有扣場地費")
+    dm("U_SUPER", "設定場地 免費場 場地費0 零打50")
+    clock.advance(minutes=5)
+    say("U_B", "打球+1 免費場")
+    assert say("U_SUPER", "活動結束") == "✅ 活動已結束"  # 場地費 0 本來就不用扣
+
+
+def test_delete_paid_entry_restores_balance(say, dm, clock):
+    say("U_C", "打球+1")
+    say("U_C", "+1")
+    say("U_SUPER", "活動結束")
+    assert balance("U_C") == (2, 120)
+    say("U_SUPER", "已繳", mentions=["U_C"])
+    entry = dm("U_SUPER", "經費").split("#")[1].split()[0]
+    say("U_C", "打球+1")  # 之後又打了一場
+    reply = dm("U_SUPER", f"刪除紀錄 {entry}")
+    assert "↩️ 已恢復 Carol 的帳目（2 次、120 元）" in reply
+    assert reply.endswith("💰 社團經費：0 元")
+    assert balance("U_C") == (3, 180)
+    entry = dm("U_SUPER", "收入 100 贊助").split("#")[1].split()[0]
+    assert "恢復" not in dm("U_SUPER", f"刪除紀錄 {entry}")
+
+
+def test_member_removed_same_day_reverts_fee(say, dm, clock):
+    say("U_B", "打球+1")
+    say("U_SUPER", "活動結束")
+    dm("U_SUPER", "設定會費 年繳 7000")
+    say("U_SUPER", "年繳加入", mentions=["U_A", "U_D"])
+    assert main.fund_balance(GROUP) == 14000
+    reply = say("U_SUPER", "會員移除", mentions=["U_A"])
+    assert reply == "✅ 已將 Alice 移出會員\n↩️ 今天記的會費 7,000 元已從社團經費扣回（視為加錯）"
+    assert main.fund_balance(GROUP) == 7000
+    clock.advance(days=1)
+    assert say("U_SUPER", "會員移除", mentions=["U_D"]) == "✅ 已將 David 移出會員"  # 隔天就不退
+    assert main.fund_balance(GROUP) == 7000

@@ -399,6 +399,11 @@ def init_tables() -> bool:
             """)
             cur.execute("CREATE INDEX IF NOT EXISTS fund_entries_group "
                         "ON fund_entries (group_id, entry_date)")
+            # 零打、會費記錄是誰的：刪除紀錄時可以把帳目恢復
+            cur.execute("ALTER TABLE fund_entries ADD COLUMN IF NOT EXISTS "
+                        "ref_user TEXT NOT NULL DEFAULT ''")
+            cur.execute("ALTER TABLE fund_entries ADD COLUMN IF NOT EXISTS "
+                        "ref_count INTEGER NOT NULL DEFAULT 0")
             cur.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS venue TEXT NOT NULL DEFAULT ''")
             # 多個群組共用一個社團：活動記在實際開團的群組，club_id 指向社團
             cur.execute("ALTER TABLE events ADD COLUMN IF NOT EXISTS club_id TEXT")
@@ -908,10 +913,14 @@ def set_auto_join(group_id: str, user_id: str, enabled: bool) -> bool:
         return cur.rowcount > 0
 
 
-def remove_member(group_id: str, user_id: str) -> bool:
-    with db_cursor() as cur:
+def remove_member(group_id: str, user_id: str) -> int | None:
+    """移出會員。不是會員回傳 None，否則回傳退回經費的會費（今天才加入的才退）。"""
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
         cur.execute("DELETE FROM members WHERE group_id=%s AND user_id=%s", (group_id, user_id))
-        return cur.rowcount > 0
+        if cur.rowcount == 0:
+            return None
+        return _revert_member_fee_today(cur, group_id, user_id)
 
 
 def remove_all_members(group_id: str) -> int:
@@ -1358,12 +1367,14 @@ def is_event_active(group_id: str, chat: str | None = None) -> bool:
         return _active_event(cur, group_id, now_ts(), chat or _chat_for(group_id)) is not None
 
 
-def _finish_event(cur, group_id: str, chat: str | None = None) -> None:
-    """結束一場：記下出席、從社團經費扣場地費，再清掉名單。"""
+def _finish_event(cur, group_id: str, chat: str | None = None) -> bool:
+    """結束一場：記下出席、從社團經費扣場地費，再清掉名單。
+    回傳 False 表示這場沒有場地、沒扣到場地費。"""
     _record_attendance(cur, group_id, chat)
-    _charge_court_fee(cur, group_id, chat)
+    charged = _charge_court_fee(cur, group_id, chat)
     _finalize_ledger(cur, group_id, chat)
     _clear_event(cur, chat or group_id)
+    return charged
 
 
 def _clear_event(cur, group_id: str) -> None:
@@ -1395,13 +1406,17 @@ def _record_attendance(cur, group_id: str, chat: str | None = None) -> int:
 
 def end_event(group_id: str, chat: str | None = None) -> bool:
     """提早結束活動。帳目保留，記下出席，清掉本次名單與候補。"""
+    return _end_event(group_id, chat) is not None
+
+
+def _end_event(group_id: str, chat: str | None = None) -> bool | None:
+    """結束活動。沒有進行中的活動回傳 None，否則回傳有沒有扣到場地費。"""
     chat = chat or _chat_for(group_id)
     with db_cursor(transaction=True) as cur:
         _lock_group(cur, group_id)
         if not _active_event(cur, group_id, now_ts(), chat):
-            return False
-        _finish_event(cur, group_id, chat)
-        return True
+            return None
+        return _finish_event(cur, group_id, chat)
 
 
 @dataclass
@@ -1597,7 +1612,7 @@ def _record_member_fee(cur, group_id: str, user_id: str, name: str, plan: str,
     """會員加入或續約時，按方案價格把會費記進社團經費。"""
     fee = _get_config_int(cur, group_id, PLAN_FEE_KEYS[plan], 0)
     if fee > 0:
-        _add_fund(cur, group_id, fee, "會費", f"{plan} {name}", user_id)
+        _add_fund(cur, group_id, fee, "會費", f"{plan} {name}", ref_user=user_id)
 
 
 def _member_session_values(cur, group_id: str, user_ids: list[str],
@@ -1679,11 +1694,12 @@ ADJUST = "調整"  # 設定經費產生的調整，不算收入或支出
 
 
 def _add_fund(cur, group_id: str, amount: int, category: str, note: str = "",
-              user_id: str = "") -> int:
+              user_id: str = "", ref_user: str = "", ref_count: int = 0) -> int:
     cur.execute(
         "INSERT INTO fund_entries (group_id, entry_date, amount, category, note, created_by, "
-        "created_at) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
-        (group_id, today_tw(), amount, category, note, user_id, now_ts()),
+        "created_at, ref_user, ref_count) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
+        "RETURNING id",
+        (group_id, today_tw(), amount, category, note, user_id, now_ts(), ref_user, ref_count),
     )
     return cur.fetchone()[0]
 
@@ -1719,23 +1735,63 @@ def set_fund(group_id: str, target: int, user_id: str) -> int:
         return diff
 
 
-def delete_fund_entry(group_id: str, entry_id: int) -> tuple | None:
-    with db_cursor() as cur:
+@dataclass
+class DeletedEntry:
+    day: date
+    amount: int
+    category: str
+    note: str
+    restored: str | None = None  # 恢復了誰的帳目（零打）
+    count: int = 0
+
+
+def delete_fund_entry(group_id: str, entry_id: int) -> DeletedEntry | None:
+    """刪掉一筆。如果是「已繳」記的零打收入，把那個人的次數和欠款恢復。"""
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
         cur.execute("DELETE FROM fund_entries WHERE group_id=%s AND id=%s "
-                    "RETURNING entry_date, amount, category, note", (group_id, entry_id))
-        return cur.fetchone()
+                    "RETURNING entry_date, amount, category, note, ref_user, ref_count",
+                    (group_id, entry_id))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        day, amount, category, note, ref_user, ref_count = row
+        deleted = DeletedEntry(day, amount, category, note)
+        if category == "零打" and ref_user and amount > 0:
+            cur.execute("UPDATE users SET count=count+%s, amount=amount+%s "
+                        "WHERE user_id=%s AND group_id=%s RETURNING name",
+                        (ref_count, amount, ref_user, group_id))
+            restored = cur.fetchone()
+            if restored:
+                deleted.restored, deleted.count = restored[0] or ref_user[-4:], ref_count
+        return deleted
 
 
-def _charge_court_fee(cur, group_id: str, chat: str | None = None) -> None:
-    """活動結束：從社團經費扣掉該場地的場地費。"""
+def _revert_member_fee_today(cur, group_id: str, user_id: str) -> int:
+    """會員今天才加入又被移除（多半是加錯）：把今天記的會費從經費刪掉。回傳金額。"""
+    cur.execute(
+        "DELETE FROM fund_entries WHERE id = (SELECT id FROM fund_entries WHERE group_id=%s "
+        "AND ref_user=%s AND category='會費' AND entry_date=%s ORDER BY id DESC LIMIT 1) "
+        "RETURNING amount",
+        (group_id, user_id, today_tw()),
+    )
+    row = cur.fetchone()
+    return row[0] if row else 0
+
+
+def _charge_court_fee(cur, group_id: str, chat: str | None = None) -> bool:
+    """活動結束：從社團經費扣掉該場地的場地費。社團有設場地、這場卻沒扣到時回傳 False。"""
     cur.execute("SELECT started_at, venue FROM events WHERE group_id=%s", (chat or group_id,))
     row = cur.fetchone()
-    if not row or not row[1]:
-        return
-    venue = _get_venue(cur, group_id, row[1])
+    venue = _get_venue(cur, group_id, row[1]) if row and row[1] else None
     if venue and venue.court_fee > 0:
         day = datetime.fromtimestamp(row[0], TW).date()
         _add_fund(cur, group_id, -venue.court_fee, "場地費", f"{day:%m/%d} {venue.name}")
+        return True
+    if venue:
+        return True  # 場地費設 0：本來就不用扣
+    cur.execute("SELECT 1 FROM venues WHERE group_id=%s LIMIT 1", (group_id,))
+    return cur.fetchone() is None
 
 
 def _fund_line(entry_id: int, day: date, amount: int, category: str, note: str) -> str:
@@ -1946,7 +2002,7 @@ def build_finance_help(in_finance_group: bool = False) -> str:
         "【記帳】",
         "設定經費 12000：把目前的經費設成這個金額",
         "收入 35000 補助／支出 900 買球：第一個詞是項目",
-        "刪除紀錄 編號：刪掉記錯的一筆",
+        "刪除紀錄 編號：刪掉記錯的一筆（已繳標錯人時，會把他的帳目恢復）",
         "（按「已繳」收到的錢、新增會員的會費會自動記入；活動結束自動扣場地費）",
         "",
         "【設定】",
@@ -1986,7 +2042,7 @@ def mark_paid(user_id: str, group_id: str, by: str = "") -> int:
     with db_cursor(transaction=True) as cur:
         _lock_group(cur, group_id)
         cur.execute(
-            "SELECT amount, name FROM users WHERE user_id=%s AND group_id=%s FOR UPDATE",
+            "SELECT amount, name, count FROM users WHERE user_id=%s AND group_id=%s FOR UPDATE",
             (user_id, group_id),
         )
         row = cur.fetchone()
@@ -1996,7 +2052,8 @@ def mark_paid(user_id: str, group_id: str, by: str = "") -> int:
         )
         paid = row[0] if row and row[0] else 0
         if paid > 0:
-            _add_fund(cur, group_id, paid, "零打", row[1] or "", by)
+            _add_fund(cur, group_id, paid, "零打", row[1] or "", by,
+                      ref_user=user_id, ref_count=row[2] or 0)
         return paid
 
 
@@ -2577,6 +2634,7 @@ def build_help_message(is_admin: bool, is_super: bool, is_boss: bool = False,
             "【團長指令】",
             "狀態：場地列表與系統狀況；打場地名稱看該場地詳細",
             "設定團長 @人：交接團長（自己就會卸任）",
+            "全部清零：社團所有人的帳目歸零（不算收入，需確認）",
             "綁定社團：讓臨時群組共用社團（在臨時群組裡打）",
             "解除綁定：臨時群組不再共用社團資料",
             "設定帳務群組：在你們的帳務群組裡打",
@@ -2627,6 +2685,10 @@ def _to_line_message(msg: Msg | str):
 def reply(reply_token: str, msg: Msg | str | list) -> None:
     """回覆訊息（免費）。傳 list 可以一次回覆多則（LINE 上限 5 則）。"""
     msgs = msg if isinstance(msg, list) else [msg]
+    prefix = getattr(_request, "reply_prefix", None)
+    if prefix:
+        if isinstance(msgs[0], str):  # 只標在第一則
+            msgs = [prefix + msgs[0]] + list(msgs[1:])
     line_bot_api.reply_message(
         ReplyMessageRequest(reply_token=reply_token,
                             messages=[_to_line_message(m) for m in msgs])
@@ -2899,6 +2961,26 @@ CONFIRM_PROMPTS = {
 }
 
 
+def clear_all_balances(group_id: str) -> int:
+    """社團所有人的次數與欠款歸零（不記入經費）。回傳清掉幾個人。"""
+    with db_cursor(transaction=True) as cur:
+        _lock_group(cur, group_id)
+        cur.execute(
+            "UPDATE users SET count=0, amount=0 WHERE group_id=%s AND (count<>0 OR amount<>0) "
+            "RETURNING amount",
+            (group_id,),
+        )
+        return len(cur.fetchall())
+
+
+def _clear_all_balances_summary(group_id: str) -> tuple[int, int]:
+    with db_cursor() as cur:
+        cur.execute("SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM users "
+                    "WHERE group_id=%s AND (count<>0 OR amount<>0)", (group_id,))
+        n, total = cur.fetchone()
+    return int(n), int(total)
+
+
 def request_confirmation(group_id: str, user_id: str, command: str,
                          payload: str | None = None, prompt: str | None = None) -> str:
     with _pending_lock:
@@ -2974,6 +3056,13 @@ def _execute_confirmed(command: str, group_id: str, reply_token: str, source_typ
         if mentions:
             text += "\n" + " ".join("{" + key + "}" for key in mentions)
         reply(reply_token, Msg(text, mentions))
+    elif command == "全部清零":
+        if is_event_active(group_id):
+            reply(reply_token, "⚠️ 還有進行中的活動，請先打「活動結束」再清零")
+            return
+        count = clear_all_balances(group_id)
+        reply(reply_token, f"✅ 已把 {count} 人的帳目清為 0（不算收入，社團經費不變）"
+              if count else "目前沒有人有帳目")
     elif command == "會員全部移除":
         count = remove_all_members(group_id)
         reply(reply_token, f"✅ 已移除全部 {count} 位會員" if count else "👥 目前沒有會員")
@@ -3059,6 +3148,14 @@ def _handle_finance_command(text: str, user_id: str, reply_token: str, raw: str 
                             group_id: str | None = None, can_write: bool = True) -> bool:
     """社團經費與設定指令。group_id 為 None 是私訊（看目前管理的社團），
     否則是帳務群組。有處理就回傳 True。"""
+    try:
+        return _finance_command(text, user_id, reply_token, raw, group_id, can_write)
+    finally:
+        _request.reply_prefix = None
+
+
+def _finance_command(text: str, user_id: str, reply_token: str, raw: str,
+                     group_id: str | None, can_write: bool) -> bool:
     private = group_id is None
     if private and text.startswith("管理群組"):
         groups = groups_for(user_id)
@@ -3101,6 +3198,9 @@ def _handle_finance_command(text: str, user_id: str, reply_token: str, raw: str 
     if text.startswith(write_prefixes) and not can_write:
         reply(reply_token, "⚠️ 只有團長和管理員可以記帳或改設定")
         return True
+    if private and text.startswith(write_prefixes):
+        # 私訊可能管好幾個社團：記帳和設定的回覆都標出是哪個社團，避免記錯
+        _request.reply_prefix = f"［{_group_label(group_id)}］"
 
     if text == "經費":
         reply(reply_token, build_fund_message(group_id))
@@ -3150,9 +3250,12 @@ def _handle_finance_command(text: str, user_id: str, reply_token: str, raw: str 
         if deleted is None:
             reply(reply_token, "找不到這筆紀錄，先打「經費」看編號")
             return True
-        day, amount, category, note = deleted
-        reply(reply_token, f"✅ 已刪除 {day:%m/%d} {_plain_signed(amount)} {category}"
-                           f"{' ' + note if note else ''}\n💰 社團經費：{fund_balance(group_id):,} 元")
+        message = (f"✅ 已刪除 {deleted.day:%m/%d} {_plain_signed(deleted.amount)} {deleted.category}"
+                   f"{' ' + deleted.note if deleted.note else ''}")
+        if deleted.restored:
+            message += (f"\n↩️ 已恢復 {fmt_name(deleted.restored)} 的帳目"
+                        f"（{deleted.count} 次、{deleted.amount:,} 元）")
+        reply(reply_token, message + f"\n💰 社團經費：{fund_balance(group_id):,} 元")
         return True
 
     if text.startswith("設定會費"):
@@ -3386,6 +3489,18 @@ def _handle_message(event) -> None:
         if venue_name is not None:
             reply(reply_token, build_venue_detail(group_id, venue_name))
             return
+        if text == "全部清零" and in_group:
+            if is_event_active(group_id):
+                reply(reply_token, "⚠️ 還有進行中的活動，請先打「活動結束」再清零")
+                return
+            people, total = _clear_all_balances_summary(group_id)
+            if not people:
+                reply(reply_token, "目前沒有人有帳目")
+                return
+            prompt = (f"⚠️ 確定要把「{_group_label(group_id)}」所有人的帳目清為 0 嗎？"
+                      f"共 {people} 人、{total:,} 元。\n不會記成收入，社團經費不變；清掉就無法復原。")
+            reply(reply_token, request_confirmation(chat_id, user_id, text, prompt=prompt))
+            return
         if text == "解除綁定" and in_group:
             if linked and unlink_group(chat_id):
                 reply(reply_token, f"✅ 已解除綁定，這個群組之後不再共用「{_group_label(group_id)}」的資料")
@@ -3555,7 +3670,14 @@ def _handle_admin_command(event, text: str, user_id: str, user_name: str, group_
         return True
 
     if text == "活動結束":
-        reply(reply_token, "✅ 活動已結束" if end_event(group_id) else "目前沒有進行中的活動")
+        charged = _end_event(group_id)
+        if charged is None:
+            reply(reply_token, "目前沒有進行中的活動")
+        elif charged:
+            reply(reply_token, "✅ 活動已結束")
+        else:
+            reply(reply_token, "✅ 活動已結束\n⚠️ 這場沒有指定場地，沒有扣場地費。"
+                               "請在私訊或帳務群組用「支出 金額 場地費」補記")
         return True
 
     if text.startswith("已繳"):
@@ -3601,11 +3723,15 @@ def _handle_admin_command(event, text: str, user_id: str, user_name: str, group_
         if not targets:
             reply(reply_token, "❌ 請使用「會員移除 @人」格式（可一次 @多人，自己用「我」）")
             return True
-        removed = [name for uid, name in targets if remove_member(group_id, uid)]
-        missing = [name for uid, name in targets if name not in removed]
+        results = [(name, remove_member(group_id, uid)) for uid, name in targets]
+        removed = [name for name, fee in results if fee is not None]
+        missing = [name for name, fee in results if fee is None]
+        reverted = sum(fee or 0 for _, fee in results)
         lines = []
         if removed:
             lines.append(f"✅ 已將 {', '.join(fmt_name(n) for n in removed)} 移出會員")
+        if reverted:
+            lines.append(f"↩️ 今天記的會費 {reverted:,} 元已從社團經費扣回（視為加錯）")
         if missing:
             lines.append(f"⚠️ {', '.join(fmt_name(n) for n in missing)} 不是會員")
         reply(reply_token, "\n".join(lines))
